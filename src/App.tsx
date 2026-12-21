@@ -7075,9 +7075,11 @@ export default function App({ consultantName = "" }: { consultantName?: string }
           setSpecialistMessage("Leonardo non ha concluso l'audit. Il sito diretto resta non verificato; Booking prosegue per le altre OTA.");
         }
       }
-      // Le recensioni sono indipendenti da tariffe e date.
-      // Fallire il calendario diretto o il lock Booking non deve nasconderle.
-      if(ids.includes("reviews")) {
+      // When both specialists are selected, Ipazia must consume THIS run's
+      // Minerva result, not a stale outcome from the previous audit.
+      // Reviews alone remain independent of pricing/date locks.
+      const reviewsAfterBooking=ids.includes("reviews")&&(needsBooking||ids.includes("booking"));
+      if(ids.includes("reviews")&&!reviewsAfterBooking) {
         setSpecialistMessage("Ipazia: verifico le recensioni indipendentemente dalla disponibilità delle tariffe.");
         await startSpecialistAgent("reviews",false,"public",()=>onAccepted("reviews"));
       }
@@ -7124,6 +7126,12 @@ export default function App({ consultantName = "" }: { consultantName?: string }
             ? "Fase 2/3: Booking confronta le date e guida gli altri canali."
             : "Minerva necessaria: nessun riferimento Booking confermato; eseguo la ricerca prima delle altre OTA.");
           await startSpecialistAgent("booking",false,"public",()=>onAccepted("booking"));
+        }
+        // Ipazia still runs if Booking returned no confirmed dates: only the
+        // commercial OTA comparison is gated by a successful date lock.
+        if(reviewsAfterBooking){
+          setSpecialistMessage("Ipazia: analizzo Google e integro l'esito appena ricevuto da Minerva.");
+          await startSpecialistAgent("reviews",false,"public",()=>onAccepted("reviews"));
         }
         // Dopo un riavvio Windows, AGENT_RUNS è vuoto anche se il file
         // result.json di Minerva esiste: non usare uno stato volatile
