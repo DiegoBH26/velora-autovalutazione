@@ -3839,7 +3839,7 @@ type BrowserPilotResult = {
     annualSummaries?:Array<{year:number;sumAvailableMonths:number;monthsAvailable:number;monthsMissing?:string[];completeYear:boolean}>;
     bounceRatePct?:number|null;pagesPerVisit?:number|null;timeOnSiteSeconds?:number|null;schemaVersion?:number};
   bookingReferenceStays?:Array<{requestedCheckin?:string;requestedCheckout?:string;checkin?:string;checkout?:string;adults?:number;status?:string}>;
-  directCommercialAudit?: { status?: string; evidence?: string[]; searchedTotal?:number; plannedTotal?:number; plannedStays?:Array<{checkin:string;checkout:string;adults:number}>; observedRoomPrices?:Array<{checkin:string;checkout:string;guests:number;nights:number;roomType:string;displayedAmount:number;currency:string;priceBasis:string;dateContextConfirmed:boolean;occupancyConfirmed:boolean;sourceUrl?:string;conditions?:string}>; verifiedQuotes?: Array<{checkin:string;checkout:string;guests:number;nights:number;roomType:string;referenceRoomKey?:string;total:number;board:string;refund:string;taxes:string;audience:string;sourceUrl?:string;verified?:boolean}>;
+  directCommercialAudit?: { status?: string; evidence?: string[]; robotsDiagnostic?:{url?:string;httpStatus?:number;allowed?:boolean|null;error?:string}; searchedTotal?:number; plannedTotal?:number; plannedStays?:Array<{checkin:string;checkout:string;adults:number}>; observedRoomPrices?:Array<{checkin:string;checkout:string;guests:number;nights:number;roomType:string;displayedAmount:number;currency:string;priceBasis:string;dateContextConfirmed:boolean;occupancyConfirmed:boolean;sourceUrl?:string;conditions?:string}>; verifiedQuotes?: Array<{checkin:string;checkout:string;guests:number;nights:number;roomType:string;referenceRoomKey?:string;total:number;board:string;refund:string;taxes:string;audience:string;sourceUrl?:string;verified?:boolean}>;
     samples?: Array<{checkin:string;checkout:string;guests:number;nights:number;status:string;sourceUrl?:string;availability?:string;
       navigation?:{openingMethod?:string;httpStatus?:number|null;siteHttpStatus?:number|null;pageReached?:boolean;reason?:string;fallbackUsed?:boolean};
       formReadiness?:{ready?:boolean;checkin?:boolean;checkout?:boolean;controls?:number;frameUrl?:string;reason?:string};
@@ -3935,6 +3935,12 @@ function formatLeonardoTechnicalLog(result: BrowserPilotResult): string {
     "VELORA · LOG TECNICO LEONARDO",
     "Struttura: "+(result.propertyName||result.propertyId),
     "Esito: "+(commercial.status||"non verificato"),
+    ...(result.bookingEngine?.url?["Booking engine individuato: "+result.bookingEngine.url,
+      "Fornitore: "+(result.bookingEngine.provider||"non riconosciuto")]:[]),
+    ...(commercial.robotsDiagnostic?["Robots.txt: "+(commercial.robotsDiagnostic.url||"n.d.")+
+      " · HTTP "+(commercial.robotsDiagnostic.httpStatus??"n.d.")+
+      " · "+(commercial.robotsDiagnostic.allowed===true?"consentito":commercial.robotsDiagnostic.allowed===false?"non consentito":"non verificabile")+
+      (commercial.robotsDiagnostic.error?" · "+commercial.robotsDiagnostic.error:"")]:[]),
     ...(result.bookingEngine?.status==="ota_redirect"
       ? ["Prenota ora → OTA: "+(result.bookingEngine.otaName||"non identificata"),
         "Pagina origine: "+(result.bookingEngine.otaSourcePage||"non rilevata"),
@@ -11007,6 +11013,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                     <b>{browserPilotResult.directCommercialAudit.searchedTotal??0} ricerche date effettivamente inviate</b> ·
                     <b>{(browserPilotResult.directCommercialAudit.observedRoomPrices||[]).length} prezzi delle camere letti</b> ·
                     {(browserPilotResult.directCommercialAudit.verifiedQuotes||[]).length} preventivi omogenei verificati.
+                    {(browserPilotResult.directCommercialAudit.evidence||[]).map((reason,i)=><p key={i} className="mt-1 text-[#50627F]">{reason}</p>)}
                     <p className="mt-1 text-[#50627F]">Leonardo riporta i prezzi mostrati dopo la ricerca, anche con condizioni incomplete. Il confronto numerico OTA richiede basi e condizioni equivalenti.</p>
                   </div>
                   {directPriceDeltas.length>0 && <div className="rounded-xl border border-[#E5DDF1] bg-white p-3">
@@ -12267,7 +12274,10 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                     <div className="mt-3 flex flex-wrap gap-2" aria-label="Stato dei singoli agenti">
                       {agentRunIds.map(id=>{
                         const state=specialistStatuses[id]?.state||"queued";
-                        const label=id==="official_site"&&state==="completed"&&leonardoNoSearch?"Ricerca NON eseguita":
+                        const currentPilot=browserPilotResult?.propertyId===activeAuditData.id?browserPilotResult:undefined;
+                        const label=id==="official_site"&&state==="completed"&&leonardoNoSearch
+                          ?(currentPilot?.directCommercialAudit?.status==="robots_unverified"?"Booking engine: accesso non verificato":"Ricerca tariffe NON eseguita"):
+                          id==="reviews"&&state==="completed"&&currentPilot?.reputation?.sampleQuality==="limited"?"Campione incompleto":
                           state==="completed"?"Completato":state==="failed"?"Errore":state==="running"?"In corso":"In coda";
                         return <span key={id} className="rounded-lg border border-[#56718B] bg-[#263B52] px-3 py-2 text-[11px] font-bold text-white">
                           {veloraAgentName(id)} · {label}
