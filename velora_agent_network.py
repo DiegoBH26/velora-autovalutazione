@@ -746,7 +746,7 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
         async with async_playwright() as playwright:
             context = await pilot._launch_velora_context(playwright, profile, data, "recensioni", ghost)
             try:
-                google = await pilot.google_reputation_observation(context, data)
+                google = await pilot.google_reputation_observation(context, data, debug_dir=output.parent)
                 # Profilazione pubblica OTA: solo rating e quantità recensioni.
                 # I prezzi eventualmente visibili sono esclusi dall'output reviews.
                 ota_profiles = {}
