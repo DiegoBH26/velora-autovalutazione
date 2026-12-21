@@ -12303,6 +12303,22 @@ async def google_reputation_observation(context, data: dict) -> dict:
             except Exception:
                 pass
 
+        # If the first click only exposed a preview, use the dedicated Reviews tab.
+        try:
+            for selector in ("[role='tab'][aria-label*='recension' i]","[role='tab'][aria-label*='review' i]",
+                             "button[jsaction*='moreReviews']","button:has-text('Tutte le recensioni')",
+                             "button:has-text('All reviews')"):
+                loc=page.locator(selector).first
+                if await loc.is_visible(timeout=350):
+                    selected=await loc.get_attribute("aria-selected")
+                    if selected!="true":
+                        await loc.click(timeout=1700)
+                        await page.wait_for_timeout(1500)
+                    if await page.locator("[data-review-id]").count()>5:
+                        opened=True
+                        break
+        except Exception:
+            pass
         # Ordina per più recenti quando disponibile.
         try:
             sort_button=None
@@ -12399,7 +12415,7 @@ async def google_reputation_observation(context, data: dict) -> dict:
         collected_reviews={}
         card_selector="div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role=\"article\"]"
         # Carica un campione più ampio, solo nel pannello pubblico recensioni.
-        # Fermati se quattro scorrimenti consecutivi non restituiscono nuove card.
+        # Fermati se sette scorrimenti consecutivi non restituiscono nuovi testi.
         stagnant=0
         previous_card_count=0
         scroll_passes=0
@@ -12428,27 +12444,45 @@ async def google_reputation_observation(context, data: dict) -> dict:
                 else:
                     stagnant=0
                     previous_card_count=len(collected_reviews)
-                if stagnant>=4 or count>=100:
+                if (stagnant>=4 and count>=100) or stagnant>=7 or len(collected_reviews)>=100:
                     break
                 scroll_passes+=1
                 if count:
                     last=cards.nth(count-1)
-                    await last.scroll_into_view_if_needed(timeout=1300)
+                    # Google Maps uses a virtualized review feed: jumping
+                    # straight to scrollHeight can leave the same five cards.
+                    # Use the real scrollable ancestor and a normal wheel input.
                     try:
-                        await page.evaluate(r"""(el) => {
+                        await last.scroll_into_view_if_needed(timeout=1500)
+                    except Exception:
+                        pass
+                    try:
+                        scroll_target=await page.evaluate(r"""(el) => {
                           let p=el;
-                          while (p && p!==document.body) {
-                            const st=getComputedStyle(p);
-                            if (/(auto|scroll)/.test(st.overflowY) && p.scrollHeight>p.clientHeight+50) {
-                              p.scrollTop=p.scrollHeight;
-                              break;
+                          while(p && p!==document.body){
+                            const s=getComputedStyle(p);
+                            if(/(auto|scroll|overlay)/.test(s.overflowY) && p.clientHeight>80 && p.scrollHeight>p.clientHeight+10){
+                              const r=p.getBoundingClientRect();
+                              const before=p.scrollTop;
+                              p.scrollBy(0,Math.max(350,Math.round(p.clientHeight*0.85)));
+                              return {x:Math.max(1,Math.min(innerWidth-1,r.left+r.width/2)),
+                                      y:Math.max(1,Math.min(innerHeight-1,r.top+r.height/2)),before,after:p.scrollTop};
                             }
                             p=p.parentElement;
                           }
+                          const r=el.getBoundingClientRect();
+                          return {x:Math.max(1,Math.min(innerWidth-1,r.left+r.width/2)),y:Math.max(1,Math.min(innerHeight-1,r.top+r.height/2))};
                         }""",await last.element_handle())
+                        if scroll_target:
+                            await page.mouse.move(scroll_target["x"],scroll_target["y"])
+                            await page.mouse.wheel(0,850 if stagnant<2 else 1350)
                     except Exception:
-                        pass
-                await page.wait_for_timeout(650)
+                        try:
+                            await last.hover(timeout=700)
+                            await page.mouse.wheel(0,850)
+                        except Exception:
+                            pass
+                await page.wait_for_timeout(1400 if stagnant else 900)
             except Exception:
                 break
 
