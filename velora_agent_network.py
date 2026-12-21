@@ -761,10 +761,20 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
     else:  # reviews only
         peer_evidence = read_peer_evidence(property_file.parent, data["id"], skip_agent=agent)
         profile = property_file.parent / "chrome-reviews"
+        if authorized_profile_dir:
+            # Dedicated user-authorized Google profile, never shared with OTA visits.
+            async with async_playwright() as playwright:
+                google_context=await pilot._launch_velora_context(playwright,authorized_profile_dir,data,"recensioni Google",False)
+                try:
+                    google=await pilot.google_reputation_observation(google_context,data,debug_dir=output.parent)
+                finally:
+                    await google_context.close()
         async with async_playwright() as playwright:
             context = await pilot._launch_velora_context(playwright, profile, data, "recensioni", ghost)
             try:
-                google = await pilot.google_reputation_observation(context, data, debug_dir=output.parent)
+                if not authorized_profile_dir:
+                    google = await pilot.google_reputation_observation(context, data, debug_dir=output.parent)
+                google["sessionMode"]="registered_google_profile" if authorized_profile_dir else "public"
                 # Profilazione pubblica OTA: solo rating e quantità recensioni.
                 # I prezzi eventualmente visibili sono esclusi dall'output reviews.
                 ota_profiles = {}
