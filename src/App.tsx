@@ -10730,6 +10730,8 @@ export default function App({ consultantName = "" }: { consultantName?: string }
       presence:(directEngine?.status==="provider_identified"?"present":"unverified"),
       presenceLabel:directEngine?.status==="provider_identified"
         ? "Booking engine identificato · Leonardo"
+        : directEngine?.status==="provider_unknown"&&directEngine.url
+          ? "Percorso di prenotazione rilevato · fornitore da identificare"
         : directEngine?.status==="not_found_in_page"
           ? "BOOKING ENGINE NON INDIVIDUATO nel campione"
           : directEngine?.status==="request_only"
