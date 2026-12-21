@@ -12168,6 +12168,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                           technical_block:"Problema tecnico segnalato",
                           identity_rejected:"Scheda di un'altra struttura scartata",
                           manual_presence:"Segnalazione manuale della presenza OTA",
+                          google_reputation_observed:"Ipazia · Campione Google acquisito",
                           reputation_shared:"Minerva · Recensioni Booking condivise",
                           reputation_integrated:"Ipazia · Recensioni integrate",
                           help_request:"Richiesta di aiuto tra agenti",
