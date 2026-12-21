@@ -272,7 +272,7 @@ def agent_output(property_id,agent_id):
 # executable commands, credentials, browser control or cross-OTA navigation.
 # Giove can audit the exchange, which never overrides evidence from the portal.
 MAILBOX_LOCK=threading.RLock()
-MAILBOX_EVENT_TYPES={"manual_presence","direct_master","booking_reference","pricing_read_failure","pricing_observed","technical_block","help_request","help_reply","review_decision","identity_rejected","reputation_shared","reputation_integrated"}
+MAILBOX_EVENT_TYPES={"manual_presence","direct_master","booking_reference","pricing_read_failure","pricing_observed","technical_block","help_request","help_reply","review_decision","identity_rejected","reputation_shared","reputation_integrated","google_reputation_observed"}
 MAILBOX_LIMIT=120
 
 
@@ -597,7 +597,10 @@ def integrate_booking_reputation(property_id, trigger):
             agent_mailbox_publish(property_id,"reviews","reputation_integrated",{
                 "recipient":"booking","sourceRun":source_run,"status":rep.get("status",""),
                 "sampleSize":rep.get("sampleSize",0),
-                "message":("Ipazia: dati di Minerva acquisiti. Campioni Google e Booking distinti, pronti per il confronto dei temi; nessuna seconda visita a Booking."
+                "message":(("Ipazia: integrato il campione Booking ("+str(sample)+" testi) "+
+                    ("nel proprio risultato appena concluso" if trigger=="reviews" else "nel risultato Ipazia già archiviato")+
+                    ". Google: "+str((reviews.get("reputation") or {}).get("sampleSize",0))+
+                    " testi. Nessuna seconda visita a Booking.")
                     if has_text else "Ipazia: ricevuto esito incompleto di Minerva. Confronto testuale Booking non disponibile; nessuna conclusione e nessuna seconda visita.")
             })
         except (OSError,ValueError,TypeError):
@@ -624,6 +627,17 @@ def agent_mailbox_result(property_id,agent_id):
             },reset=True)
         return
     if agent_id=="reviews":
+        google=result.get("reputation") or {}
+        sample=int(google.get("sampleSize") or 0)
+        agent_mailbox_publish(property_id,"reviews","google_reputation_observed",{
+            "recipient":"giove","propertyName":result.get("propertyName",""),
+            "sourceRun":result.get("createdAt",""),"status":google.get("status",""),
+            "rating":google.get("rating"),"ratingScale":5,
+            "reviewCount":google.get("reviewCount"),"sampleSize":sample,
+            "strengthCount":len(google.get("strengths") or []),"weaknessCount":len(google.get("weaknesses") or []),
+            "message":"Ipazia: lettura Google conclusa. "+str(sample)+" testi analizzati. "+
+                ("Campione limitato: nessuna conclusione sull'intera reputazione." if google.get("sampleQuality")!="sampled" else "Temi ed esempi disponibili nel risultato reputazione.")
+        })
         integrate_booking_reputation(property_id,"reviews")
         return
     if agent_id=="booking":
