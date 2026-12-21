@@ -113,5 +113,47 @@ class IpaziaHotelPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rating Google non confermato",function)
 
 
+class FakeNativeSelect:
+    def __init__(self, labels, selected):
+        self.options=[{"label":label,"value":str(i)} for i,label in enumerate(labels)]
+        self.selected=selected
+        self.changes=0
+
+    async def is_visible(self,**kw):
+        return True
+
+    async def evaluate(self,script):
+        if "selectedOptions" in script:
+            return self.options[int(self.selected)]["label"]
+        return self.options
+
+    async def input_value(self):
+        return self.selected
+
+    async def select_option(self,value,**kw):
+        self.selected=value
+        self.changes+=1
+
+
+class IpaziaSourceFilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_source_select_not_sort_and_verify_selected_value(self):
+        helper=next(n for n in ast.walk(GOOGLE) if isinstance(n,ast.AsyncFunctionDef)
+                    and n.name=="select_native_google_review_source")
+        sort=FakeNativeSelect(["Più pertinenti","Più recenti"],"0")
+        source=FakeNativeSelect(["Tutte le recensioni","Google","Booking.com","Tripadvisor"],"0")
+        class Page:
+            def locator(self,selector):
+                return FakeList([sort,source])
+            async def wait_for_timeout(self,ms):
+                pass
+        scope={"page":Page(),"re":re}
+        exec(compile(ast.Module(body=[helper],type_ignores=[]),"source-filter","exec"),scope)
+        self.assertTrue(await scope["select_native_google_review_source"]())
+        self.assertEqual(source.selected,"1")
+        self.assertEqual(sort.changes,0)
+        self.assertTrue(await scope["select_native_google_review_source"]())
+        self.assertEqual(source.changes,1)
+
+
 if __name__=="__main__":
     unittest.main()
