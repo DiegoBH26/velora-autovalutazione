@@ -57,7 +57,7 @@ class VeloraReviewIdentityTests(unittest.TestCase):
         self.assertIn('"sampleCoveragePct"',pilot)
         self.assertIn('"positiveSignals":isolated_positive',pilot)
         self.assertIn('stagnant>=4',pilot)
-        self.assertIn('count>=100',pilot)
+        self.assertIn('google_review_target(review_count)',pilot)
 
     def test_wrong_ota_listing_does_not_get_scanned(self):
         pilot=src("browser_audit_pilot.py")
