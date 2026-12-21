@@ -4078,6 +4078,9 @@ function providerFromBookingUrl(value: string): { provider: string; mode: string
     if (host === 'book.ermeshotels.com' || host.endsWith('.book.ermeshotels.com')) {
       return { provider: 'ErmesHotels', mode: 'Fornitore indicato dal dominio del percorso di prenotazione', status: 'present' };
     }
+    if (host.endsWith('.praenoto.it')) {
+      return { provider: 'Praenoto (Booking Designer)', mode: 'Fornitore indicato dal dominio del percorso di prenotazione', status: 'present' };
+    }
     if (['booking.com', 'airbnb.com', 'expedia.com', 'expedia.it', 'vrbo.com', 'hotels.com', 'agoda.com', 'trip.com'].some((domain) => host === domain || host.endsWith(`.${domain}`))) {
       return null;
     }
