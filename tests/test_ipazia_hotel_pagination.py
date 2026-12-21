@@ -86,6 +86,18 @@ class IpaziaHotelPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source.clicks,0)
         self.assertEqual(next_page.clicks,1)
 
+    async def test_numbered_italian_button_from_diagnostic(self):
+        source=FakeItem("Tutte le recensioni")
+        next_page=FakeItem("Vedi altre recensioni (248)")
+        self.assertEqual(await self.run_helper([source,next_page]),"Vedi altre recensioni (248)")
+        self.assertEqual(next_page.clicks,1)
+        self.assertEqual(source.clicks,0)
+
+    async def test_numbered_english_button(self):
+        next_page=FakeItem("See more reviews (1,248)")
+        self.assertEqual(await self.run_helper([next_page]),"See more reviews (1,248)")
+        self.assertEqual(next_page.clicks,1)
+
     async def test_external_link_not_followed(self):
         other=FakeItem("Altre recensioni","https://www.tripadvisor.com/Hotel_Review")
         self.assertEqual(await self.run_helper([other]),"")
