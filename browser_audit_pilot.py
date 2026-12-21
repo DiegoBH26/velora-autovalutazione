@@ -11796,7 +11796,13 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
                 else:
                     # Booking's individual score alone cannot prove that a
                     # particular service was praised or criticised.
-                    sentiments.append(_local_review_sentiment(context,None if review.get("source")=="booking" else star))
+                    if review.get("source")=="google":
+                        local=_local_review_sentiment(context,None)
+                        if re.search(r"\b(?:prezz[oi]\s+(?:e\s+)?(?:un\s+pochino\s+|un\s+po\s+|troppo\s+)?alt[oi]|scelta\s+limitata|poco\s+personale|personale\s+insufficiente)\b",norm_context):
+                            local="negative"
+                        sentiments.append(local)
+                    else:
+                        sentiments.append(_local_review_sentiment(context,None if review.get("source")=="booking" else star))
             if "negative" in sentiments:
                 sentiment="negative"
                 chosen=matched_contexts[sentiments.index("negative")]
@@ -11804,7 +11810,7 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
                 sentiment="positive"
                 chosen=matched_contexts[sentiments.index("positive")]
             else:
-                sentiment=_local_review_sentiment(matched_contexts[0],star)
+                sentiment="neutral" if review.get("source")=="google" else _local_review_sentiment(matched_contexts[0],star)
                 chosen=matched_contexts[0]
 
             stat=theme_stats[theme]
@@ -12686,7 +12692,14 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                   if(!/\bgoogle\b/i.test(provider)||/\bbooking|tripadvisor|expedia|agoda|hotels\.com/i.test(provider)){otherSource++;continue;}
                 }
                 const nodes=[...card.querySelectorAll(textSelector)].filter(el=>el.getClientRects().length&&!el.closest('[data-review-owner-response],.CDe7pd'));
-                const values=nodes.map(el=>cleanText(el.innerText||el.textContent)).filter(Boolean);
+                // Prefer the actual comment leaf. The hotel wrapper may
+                // also contain structured room/service scores and trip type.
+                const direct=nodes.filter(el=>el.matches('.wiI7pd,[data-review-text],span[jsname="bN97Pc"]'));
+                const values=(direct.length?direct:nodes).map(el=>{
+                  let value=cleanText(el.innerText||el.textContent);
+                  value=value.split(/(?:\s*Viaggio\s*(?:Vacanza|Lavoro)|\s*In gruppo\s*(?:Famiglia|Coppia|Amici)|\s*Camere\s*:\s*[1-5]\s*(?:Servizio|Posizione)|\s*Punti forti dell.hotel|\s*Tipo di colazione\s*(?:Buffet|Scelta|Alla carta)|\s*Comfort del letto|\s*Trip type\s*:|\s*Rooms\s*:\s*[1-5]\s*(?:Service|Location))/i)[0].trim();
+                  return value;
+                }).filter(Boolean);
                 // Only actual guest comment text, not names, travel type,
                 // review count, hotel subratings or management responses.
                 const text=values.sort((a,b)=>b.length-a.length)[0]||'';
@@ -12698,7 +12711,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 if(byText.has(marker)&&!byId.has(key))continue;
                 byText.add(marker);
                 const dateNode=card.querySelector('.rsqaWe,.xRkPPb,.DU9Pgb');
-                const row={id,text:text.slice(0,3500),stars:starMatch?Number(starMatch[1].replace(',','.')):null,date:clean(dateNode?.textContent).slice(0,100),hasResponse:!!card.querySelector('.CDe7pd,[data-review-owner-response]')};
+                const row={id,source:'google',text:text.slice(0,3500),stars:starMatch?Number(starMatch[1].replace(',','.')):null,date:clean(dateNode?.textContent).slice(0,100),hasResponse:!!card.querySelector('.CDe7pd,[data-review-owner-response]')};
                 if(!byId.has(key)||byId.get(key).text.length<row.text.length)byId.set(key,row);
               }
               const out=[...byId.values()].slice(0,100);
@@ -12751,6 +12764,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         scroll_diagnostics=[]
         full_panel_retry=False
         pagination_attempts=0
+        pagination_diagnostics=[]
+        pagination_no_progress=0
         try:
             initial_feed=await locate_google_review_feed()
             if initial_feed.get("cards",0)<=5 and not hotel_panel:
@@ -12820,12 +12835,45 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     selected=await advance_google_review_page()
                     if selected:
                         review_open_evidence+=" · avanzamento esplicito: "+selected
-                        was_hotel_panel=hotel_panel
-                        await configure_hotel_review_panel()
-                        if hotel_panel and not was_hotel_panel:
-                            collected_reviews.clear()
-                            previous_card_count=0
+                        before_keys=set(collected_reviews)
+                        # Do not reopen or re-sort the review list after a
+                        # pagination click: that can reset it to the preview.
+                        # Wait for the public UI to render the next batch.
+                        state={}
+                        for wait_pass in range(8):
+                            state=await hotel_review_controls()
+                            visible_source=str(state.get("source") or "").strip()
+                            if visible_source:
+                                source_filter="Google" if re.fullmatch(r"(?:Google|Solo Google|Recensioni (?:di |su )?Google|Google reviews)(?:\s*\([\d.,]+\))?",visible_source,re.I) else "Google non confermato"
+                            elif hotel_panel:
+                                # No explicit filter on the new view: require
+                                # individual Google attribution instead.
+                                source_filter="Google non confermato"
+                            batch=await read_visible_google_reviews()
+                            for row in batch.get("rows") or []:
+                                key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
+                                if key and len(str(row.get("text") or ""))>=len(str((collected_reviews.get(key) or {}).get("text") or "")):
+                                    collected_reviews[key]=row
+                            if set(collected_reviews)-before_keys:
+                                break
+                            await page.wait_for_timeout(1000)
+                        added=len(set(collected_reviews)-before_keys)
+                        after_feed=await locate_google_review_feed()
+                        public_notice=await page.evaluate(r"""() => /insieme limitato di dati di Google Maps|limited (?:set|amount) of (?:Google Maps )?data/i.test(document.body.innerText||'')""")
+                        pagination_diagnostics.append({"control":selected,"newTexts":added,
+                            "source":source_filter,"cards":after_feed.get("cards"),"top":after_feed.get("top"),
+                            "total":after_feed.get("total"),"limitedViewNotice":bool(public_notice)})
+                        if not added and debug_dir is not None:
+                            try:
+                                dest=Path(debug_dir)
+                                dest.mkdir(parents=True,exist_ok=True)
+                                await page.screenshot(path=str(dest/"ipazia_dopo_vedi_altre.png"),full_page=False,timeout=5000)
+                            except Exception:
+                                pass
                         await read_google_review_summary()
+                        pagination_no_progress=0 if added else pagination_no_progress+1
+                        if pagination_no_progress>=2:
+                            break
                         stagnant=0
                         continue
                 if (stagnant>=4 and count>=100) or stagnant>=7 or len(collected_reviews)>=100:
@@ -12991,13 +13039,14 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
             "hotelReviewPanel":hotel_panel,
-            "reviewReaderRevision":"ipazia-hotel-more-reviews-r1-20261221",
+            "reviewReaderRevision":"ipazia-hotel-after-click-r2-20261221",
             "reviewSourceFilter":source_filter,
             "reviewSort":sort_filter,
             "overviewRating":overview_rating,
             "ratingSource":rating_source,
             "hotelDetectionDiagnostics":hotel_detection_log,
             "paginationAttempts":pagination_attempts,
+            "paginationDiagnostics":pagination_diagnostics,
             "scrollDiagnostics":scroll_diagnostics,
             "extractionDiagnostics":extraction_diagnostics,
             "diagnosticScreenshot":screenshot_path,
