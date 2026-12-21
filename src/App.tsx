@@ -7079,9 +7079,11 @@ export default function App({ consultantName = "" }: { consultantName?: string }
       // Minerva result, not a stale outcome from the previous audit.
       // Reviews alone remain independent of pricing/date locks.
       const reviewsAfterBooking=ids.includes("reviews")&&(needsBooking||ids.includes("booking"));
-      if(ids.includes("reviews")&&!reviewsAfterBooking) {
-        setSpecialistMessage("Ipazia: verifico le recensioni indipendentemente dalla disponibilità delle tariffe.");
-        await startSpecialistAgent("reviews",false,"public",()=>onAccepted("reviews"));
+      if(ids.includes("reviews")) {
+        if(!reviewsAfterBooking){
+          setSpecialistMessage("Ipazia: verifico le recensioni indipendentemente dalla disponibilità delle tariffe.");
+          await startSpecialistAgent("reviews",false,"public",()=>onAccepted("reviews"));
+        }
       }
       if(needsBooking || ids.includes("booking")){
         // Un singolo specialista come Galileo deve riutilizzare il lavoro
