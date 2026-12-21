@@ -74,10 +74,14 @@ class FakePage:
 class IpaziaHotelPaginationTests(unittest.IsolatedAsyncioTestCase):
     async def run_helper(self,items):
         page=FakePage(items)
-        scope={"page":page,"re":re,"urlparse":urlparse,"urljoin":urljoin,
+        from types import SimpleNamespace
+        scope={"initial_page":page,"context":SimpleNamespace(pages=[page]),"re":re,"urlparse":urlparse,"urljoin":urljoin,
                "name":"Example","city":"Test","specialist_booking_name_matches":lambda *a:True}
-        exec(compile(ast.Module(body=[HELPER],type_ignores=[]),"ipazia-pagination","exec"),scope)
-        return await scope["advance_google_review_page"]()
+        # Reproduce the enclosing function needed by the nonlocal page.
+        factory=ast.parse("def make_helper():\n    page=initial_page\n    return advance_google_review_page\n")
+        factory.body[0].body.insert(1,HELPER)
+        exec(compile(ast.fix_missing_locations(factory),"ipazia-pagination","exec"),scope)
+        return await scope["make_helper"]()
 
     async def test_real_load_more_clicked_not_source_filter(self):
         source=FakeItem("Tutte le recensioni")
