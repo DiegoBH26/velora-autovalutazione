@@ -12375,14 +12375,24 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
               const sourceRx=/tutte le recen|all reviews|recensioni (?:di |su )?google|google reviews/i;
               const summaryRx=/riepilogo delle recensioni google|google review summary/i;
               const label=e=>e.tagName==='SELECT'?clean(e.selectedOptions[0]?.text||''):clean((e.innerText||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('placeholder')||'')+' '+(e.getAttribute('title')||''));
+              // Maps custom dropdowns show e.g. "Google [arrow] Google":
+              // use their accessible label, not concatenated inner text.
+              const sourceLabel=e=>{
+                if(e.tagName==='SELECT')return clean(e.selectedOptions[0]?.text||'');
+                const aria=clean(e.getAttribute('aria-label'));
+                const text=clean(e.innerText).replace(/[\uE000-\uF8FF]/g,'').trim();
+                const accepted=/^(?:Google|Solo Google|Recensioni (?:di |su )?Google|Google reviews|Tutte le recensioni|All reviews|Booking\.com|Tripadvisor)(?:\s*\([\d.,]+\))?$/i;
+                if(accepted.test(aria))return aria;
+                if(accepted.test(text))return text;
+                return '';
+              };
               const controls=[...document.querySelectorAll('button,[role="combobox"],select,[role="button"],input,[role="searchbox"],[contenteditable="true"]')].filter(visible);
               const search=controls.find(e=>searchRx.test(label(e)));
               const sort=controls.find(e=>sortRx.test(label(e))&&label(e).length<120);
-              const source=controls.find(e=>sourceRx.test(label(e))&&label(e).length<120)
-                ||controls.find(e=>/^(?:Google|Solo Google)(?:\s*\([\d.,]+\))?$/i.test(e.tagName==='SELECT'?label(e):clean(e.innerText||e.getAttribute('aria-label')))&&e.getAttribute('role')!=='option'&&(e.getAttribute('aria-haspopup')||e.getAttribute('role')==='combobox'||e.tagName==='BUTTON'||e.tagName==='SELECT'));
+              const source=controls.find(e=>sourceLabel(e)&&e.getAttribute('role')!=='option'&&e.getAttribute('role')!=='menuitem'&&e.getAttribute('role')!=='menuitemradio'&&(e.tagName==='SELECT'||e.tagName==='BUTTON'||e.getAttribute('role')==='button'||e.getAttribute('role')==='combobox'||e.getAttribute('aria-haspopup')));
               const summary=[...document.querySelectorAll('h2,h3,[role="heading"],div,span')].find(e=>visible(e)&&e.children.length<=1&&summaryRx.test(clean(e.innerText||e.textContent))&&clean(e.innerText||e.textContent).length<90);
               const found=Boolean((search&&sort)||(search&&source)||(sort&&source)||(summary&&search)||(summary&&sort));
-              return {found,search:search?label(search):'',sort:sort?label(sort):'',source:source?label(source):'',summary:!!summary,controls:controls.map(label).filter(t=>t&&t.length<120).slice(0,45)};
+              return {found,search:search?label(search):'',sort:sort?label(sort):'',source:source?sourceLabel(source):'',summary:!!summary,controls:controls.map(label).filter(t=>t&&t.length<120).slice(0,45)};
             }""")
         hotel_detection_log=[]
         async def select_native_google_review_source():
@@ -12418,7 +12428,12 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             hotel_info=await hotel_review_controls()
             hotel_detection_log.append(hotel_info)
             native_google=await select_native_google_review_source()
-            hotel_panel=bool(hotel_info.get("found")) or hotel_panel or native_google
+            def google_source_label(value):
+                return bool(re.fullmatch(r"(?:Google|Solo Google|Recensioni (?:di |su )?Google|Google reviews)(?:\s*\([\d.,]+\))?",str(value or "").strip(),re.I))
+            custom_google=google_source_label(hotel_info.get("source"))
+            if custom_google:
+                source_filter="Google"
+            hotel_panel=bool(hotel_info.get("found")) or hotel_panel or native_google or custom_google
             if native_google:
                 source_filter="Google"
                 hotel_detection_log.append({"source":"Google","selection":"native select selectedOptions verified"})
@@ -12428,7 +12443,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 for selector in ("button:has-text('Tutte le recensioni')","button:has-text('Tutte le recen')","[role='combobox']:has-text('Tutte le recen')",
                                  "[role='button']:has-text('Tutte le recen')","button[aria-label*='tutte le recen' i]","[role='combobox'][aria-label*='recension' i]",
                                  "button:has-text('All reviews')","[role='combobox']:has-text('All reviews')","[role='button']:has-text('All reviews')"):
-                    if native_google:
+                    if native_google or custom_google:
                         break
                     loc=page.locator(selector).first
                     if not await loc.is_visible(timeout=300):
@@ -12488,7 +12503,9 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 await page.wait_for_timeout(1000)
                 final_controls=await hotel_review_controls()
                 hotel_detection_log.append(final_controls)
-                if source_filter=="Google":
+                if google_source_label(final_controls.get("source")):
+                    source_filter="Google"
+                elif source_filter=="Google":
                     if native_google:
                         # Verify the selected value again after sorting.
                         if not await select_native_google_review_source():
@@ -12701,7 +12718,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     item=controls.nth(idx)
                     try:
                         label=await item.evaluate("""e=>[e.innerText,e.getAttribute('aria-label'),e.getAttribute('title')].filter(Boolean).map(s=>s.trim()).join(' | ')""",timeout=350)
-                        if not any(re.fullmatch(r"(?:altre recensioni|mostra altre recensioni|carica altre recensioni|visualizza altre recensioni|leggi altre recensioni|more reviews|show more reviews|load more reviews|see more reviews|pagina successiva|next page|successiva|next)",part.strip(),re.I) for part in label.split("|")):
+                        if not any(re.fullmatch(r"(?:altre recensioni|vedi altre recensioni|mostra altre recensioni|carica altre recensioni|visualizza altre recensioni|leggi altre recensioni|more reviews|show more reviews|load more reviews|see more reviews|pagina successiva|next page|successiva|next)(?:\s*\([\d.,\s]+\))?",part.strip(),re.I) for part in label.split("|")):
                             continue
                         if not await item.is_visible(timeout=150) or not await item.is_enabled(timeout=150):
                             continue
@@ -12798,7 +12815,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         await read_google_review_summary()
                         stagnant=0
                         continue
-                if stagnant>=2 and feed.get("found") and feed.get("top",0)+feed.get("height",0)>=feed.get("total",0)-30 and pagination_attempts<3:
+                if stagnant>=2 and feed.get("found") and feed.get("top",0)+feed.get("height",0)>=feed.get("total",0)-30 and pagination_attempts<25:
                     pagination_attempts+=1
                     selected=await advance_google_review_page()
                     if selected:
@@ -12974,6 +12991,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
             "hotelReviewPanel":hotel_panel,
+            "reviewReaderRevision":"ipazia-hotel-more-reviews-r1-20261221",
             "reviewSourceFilter":source_filter,
             "reviewSort":sort_filter,
             "overviewRating":overview_rating,
