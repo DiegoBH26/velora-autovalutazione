@@ -12101,7 +12101,7 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
             "sampleCoveragePct":round(100*size/base["reviewCount"],1) if isinstance(base.get("reviewCount"),(int,float)) and base["reviewCount"]>0 else None}
 
 
-async def google_reputation_observation(context, data: dict) -> dict:
+async def google_reputation_observation(context, data: dict, *, debug_dir=None) -> dict:
     """Campione pubblico Google Maps: rating, volume, recensioni, temi ed esempi."""
     name=str(data.get("name") or "").strip()
     city=str(data.get("city") or "").strip()
@@ -12365,7 +12365,10 @@ async def google_reputation_observation(context, data: dict) -> dict:
         # preview. Scope scroll to a visible container containing guest cards.
         async def locate_google_review_feed():
             return await page.evaluate(r"""() => {
-              const cards=[...document.querySelectorAll('[data-review-id],.jftiEf')].filter(e=>e.getClientRects().length);
+              // A review ID also occurs on nested action buttons. Only count
+              // distinct review containers, not the number of matching nodes.
+              const raw=[...document.querySelectorAll('[data-review-id],.jftiEf')].filter(e=>e.getClientRects().length);
+              const cards=[...new Set(raw.map(e=>e.closest('.jftiEf')||e.closest('div[data-review-id]')).filter(e=>e&&e.querySelector('[role="img"][aria-label*="stell" i],[role="img"][aria-label*="star" i],.kvMYJc,.wiI7pd,[data-review-text]')))];
               const candidates=new Map();
               for(const card of cards){
                 for(let p=card.parentElement;p&&p!==document.body;p=p.parentElement){
@@ -12377,10 +12380,10 @@ async def google_reputation_observation(context, data: dict) -> dict:
               }
               const ranked=[...candidates].sort((a,b)=>b[1]-a[1]||a[0].clientHeight-b[0].clientHeight);
               document.querySelectorAll('[data-velora-review-feed]').forEach(e=>e.removeAttribute('data-velora-review-feed'));
-              if(!ranked.length)return {cards:cards.length,found:false};
+              if(!ranked.length)return {cards:cards.length,rawNodes:raw.length,found:false};
               const [feed,n]=ranked[0];feed.setAttribute('data-velora-review-feed','1');
               const r=feed.getBoundingClientRect();
-              return {found:true,cards:n,top:feed.scrollTop,height:feed.clientHeight,total:feed.scrollHeight,
+              return {found:true,cards:n,rawNodes:raw.length,top:feed.scrollTop,height:feed.clientHeight,total:feed.scrollHeight,
                 x:Math.max(1,Math.min(innerWidth-1,r.left+r.width/2)),
                 y:Math.max(1,Math.min(innerHeight-1,r.top+r.height/2))};
             }""")
@@ -12424,73 +12427,61 @@ async def google_reputation_observation(context, data: dict) -> dict:
             try:
                 return await page.evaluate(r"""() => {
               const clean=(v)=>String(v||'').replace(/\s+/g,' ').trim();
-              const feed=document.querySelector('[data-velora-review-feed]')||document;
-              let cards=Array.from(feed.querySelectorAll('div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role="article"]')).filter(c=>c.getClientRects().length);
-              const identified=cards.filter(c=>c.hasAttribute('data-review-id')||c.classList.contains('jftiEf'));
-              if(identified.length)cards=identified;
-              if (!cards.length) {
-                const starNodes=Array.from(document.querySelectorAll('[role="img"][aria-label*="stell" i], [role="img"][aria-label*="star" i]'));
-                const inferred=[];
-                for (const star of starNodes) {
-                  let node=star.parentElement;
-                  for (let depth=0; node && depth<7; depth+=1, node=node.parentElement) {
-                    const text=(node.innerText || node.textContent || '').replace(/\s+/g,' ').trim();
-                    if (text.length>=25 && text.length<=3500 && (
-                      node.querySelector('.wiI7pd,[data-review-text],span[jsname="bN97Pc"],.MyEned') ||
-                      /(giorn|settiman|mes|ann|day|week|month|year)/i.test(text)
-                    )) {
-                      inferred.push(node);
-                      break;
-                    }
+              const textSelector='.wiI7pd,[data-review-text],span[jsname="bN97Pc"],[class*="review-text"],.MyEned';
+              const starSelector='[role="img"][aria-label*="stell" i],[role="img"][aria-label*="star" i],.kvMYJc[aria-label]';
+              const raw=[...document.querySelectorAll('[data-review-id],.jftiEf,[role="article"]')].filter(e=>e.getClientRects().length);
+              const candidates=new Set();
+              for(const el of raw){
+                let card=el.closest('.jftiEf')||el.closest('div[data-review-id]')||el.closest('[role="article"]');
+                if(!card)continue;
+                // Climb only within this review when the ID lives on an
+                // action button; never climb into a multi-review feed.
+                for(let depth=0;card&&depth<4;depth++,card=card.parentElement){
+                  if(card.querySelectorAll('.jftiEf').length>1)break;
+                  if(card.querySelector(starSelector)||card.querySelector(textSelector)){
+                    candidates.add(card);break;
                   }
                 }
-                cards=inferred;
               }
-              const seen=new Set();
-              const out=[];
-              for (const card of cards) {
-                const id=card.getAttribute('data-review-id') || clean(card.textContent).slice(0,120);
-                if (!id || seen.has(id)) continue;
-                seen.add(id);
-                const textNode=card.querySelector('.wiI7pd,[data-review-text],span[jsname="bN97Pc"],.MyEned,[class*="review-text"]');
-                let text=clean(textNode?.textContent || '');
-                if (!text) {
-                  const rawLines=String(card.innerText || card.textContent || '').split(/\n+/).map(clean).filter(Boolean);
-                  const filtered=rawLines.filter((line) => {
-                    const low=line.toLowerCase();
-                    if (line.length<4) return false;
-                    if (/^\d(?:[.,]\d)?$/.test(line)) return false;
-                    if (/^\d+\s*(?:recensioni|reviews)$/i.test(line)) return false;
-                    if (/(?:stella|stelle|star|stars)$/i.test(line)) return false;
-                    if (/^(?:local guide|guida locale)$/i.test(line)) return false;
-                    if (/^(?:altro|more|condividi|share|mi piace|like)$/i.test(line)) return false;
-                    if (/^(?:\d+|una|un)\s+(?:giorn|settiman|mes|ann|day|week|month|year)/i.test(low)) return false;
-                    return true;
-                  });
-                  if (filtered.length>2) filtered.shift();
-                  text=clean(filtered.join(' '));
+              // Some layouts use a comment text node rather than a card ID.
+              // Require a guest star score and one text-bearing review block.
+              for(const el of document.querySelectorAll(textSelector)){
+                if(!el.getClientRects().length)continue;
+                for(let p=el.parentElement,depth=0;p&&depth<6;p=p.parentElement,depth++){
+                  if(p.querySelectorAll('.jftiEf').length>1||p.querySelectorAll(starSelector).length>2)break;
+                  if(p.querySelector(starSelector)){candidates.add(p.closest('.jftiEf')||p);break;}
                 }
-                if (!text) continue;
-                const starNode=card.querySelector('span[role="img"][aria-label*="stell" i],span[role="img"][aria-label*="star" i],[role="img"][aria-label*="stell" i],[role="img"][aria-label*="star" i], .kvMYJc[aria-label], [class*="rating"][aria-label]');
-                const starAria=clean(starNode?.getAttribute('aria-label'));
-                const starMatch=starAria.match(/([1-5](?:[.,]\d)?)/);
-                const dateNode=card.querySelector('.rsqaWe,.xRkPPb,.DU9Pgb');
-                const hasResponse=!!card.querySelector('.CDe7pd,[data-review-owner-response],.wiI7pd + div .CDe7pd');
-                out.push({
-                  id:card.getAttribute('data-review-id')||'',
-                  text:text.slice(0,2200),
-                  stars:starMatch ? Number(starMatch[1].replace(',','.')) : null,
-                  date:clean(dateNode?.textContent).slice(0,100),
-                  hasResponse
-                });
-                if (out.length>=100) break;
               }
-              return out;
+              const byId=new Map(),byText=new Set();
+              let ratingOnly=0,discarded=0;
+              const cleanText=(v)=>clean(v).replace(/\s*(?:Mostra altro|Show more|Read more|Leggi di più)\s*$/i,'').trim();
+              for(const card of candidates){
+                const starNode=card.querySelector(starSelector);
+                const starMatch=clean(starNode?.getAttribute('aria-label')).match(/([1-5](?:[.,]\d)?)/);
+                const nodes=[...card.querySelectorAll(textSelector)].filter(el=>el.getClientRects().length&&!el.closest('[data-review-owner-response],.CDe7pd'));
+                const values=nodes.map(el=>cleanText(el.innerText||el.textContent)).filter(Boolean);
+                // Only actual guest comment text, not names, travel type,
+                // review count, hotel subratings or management responses.
+                const text=values.sort((a,b)=>b.length-a.length)[0]||'';
+                if(!text){if(starMatch)ratingOnly++;else discarded++;continue;}
+                if(/^(?:nessun commento|no comment|l['’]ospite non ha lasciato.*|the guest (?:did not|has not) leave.*)$/i.test(text)){ratingOnly++;continue;}
+                const id=card.getAttribute('data-review-id')||card.querySelector('[data-review-id]')?.getAttribute('data-review-id')||'';
+                const marker=text.toLocaleLowerCase();
+                const key=id||marker;
+                if(byText.has(marker)&&!byId.has(key))continue;
+                byText.add(marker);
+                const dateNode=card.querySelector('.rsqaWe,.xRkPPb,.DU9Pgb');
+                const row={id,text:text.slice(0,3500),stars:starMatch?Number(starMatch[1].replace(',','.')):null,date:clean(dateNode?.textContent).slice(0,100),hasResponse:!!card.querySelector('.CDe7pd,[data-review-owner-response]')};
+                if(!byId.has(key)||byId.get(key).text.length<row.text.length)byId.set(key,row);
+              }
+              const out=[...byId.values()].slice(0,100);
+              return {rows:out,rawNodes:raw.length,uniqueCards:candidates.size,ratingOnly,discarded};
             }""")
-            except Exception:
-                return []
+            except Exception as exc:
+                return {"rows":[],"error":type(exc).__name__}
 
         collected_reviews={}
+        extraction_diagnostics=[]
         scroll_diagnostics=[]
         full_panel_retry=False
         try:
@@ -12522,7 +12513,10 @@ async def google_reputation_observation(context, data: dict) -> dict:
                             await item.click(timeout=450)
                     except Exception:
                         pass
-                for row in await read_visible_google_reviews():
+                extracted=await read_visible_google_reviews()
+                if len(extraction_diagnostics)<20:
+                    extraction_diagnostics.append({k:v for k,v in extracted.items() if k!="rows"}|{"texts":len(extracted.get("rows") or [])})
+                for row in extracted.get("rows") or []:
                     key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
                     if key and len(str(row.get('text') or ''))>=len(str((collected_reviews.get(key) or {}).get('text') or '')):
                         collected_reviews[key]=row
@@ -12610,7 +12604,8 @@ async def google_reputation_observation(context, data: dict) -> dict:
         except Exception:
             pass
 
-        for row in await read_visible_google_reviews():
+        final_extract=await read_visible_google_reviews()
+        for row in final_extract.get("rows") or []:
             key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
             if key and len(str(row.get('text') or ''))>=len(str((collected_reviews.get(key) or {}).get('text') or '')):
                 collected_reviews[key]=row
@@ -12644,6 +12639,18 @@ async def google_reputation_observation(context, data: dict) -> dict:
             )
         except Exception:
             pass
+        # Save a local diagnostic screenshot only when coverage stays weak.
+        # It is never transmitted to the mailbox or uploaded externally.
+        screenshot_path=""
+        if sample_quality!="sampled" and debug_dir is not None:
+            try:
+                dest=Path(debug_dir)
+                dest.mkdir(parents=True,exist_ok=True)
+                snap=dest/"ipazia_pannello_recensioni.png"
+                await page.screenshot(path=str(snap),full_page=False,timeout=5000)
+                screenshot_path=str(snap.resolve())
+            except Exception:
+                pass
         preview=" | ".join(_review_snippet(str(item.get("text") or ""),110) for item in reviews[:2])
         print(
             f"reputation open: {review_open_evidence or 'nessun cambio DOM confermato'}",
@@ -12667,6 +12674,8 @@ async def google_reputation_observation(context, data: dict) -> dict:
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
             "scrollDiagnostics":scroll_diagnostics,
+            "extractionDiagnostics":extraction_diagnostics,
+            "diagnosticScreenshot":screenshot_path,
             **analysis,
             "evidence":(
                 f"Google Maps: scheda «{observed_name or name}»; "
@@ -12675,7 +12684,9 @@ async def google_reputation_observation(context, data: dict) -> dict:
                 f"campione testuale analizzato {len(reviews)}. "
                 f"Copertura: {round(100*review_ratio,1) if review_ratio is not None else 'non calcolabile'}%; "
                 f"qualità campione: {sample_quality}; scorrimenti: {scroll_passes}. "
+                f"Elementi DOM: {final_extract.get('rawNodes','n.d.')}; schede candidate: {final_extract.get('uniqueCards','n.d.')}; testi leggibili finali: {len(final_extract.get('rows') or [])}; senza testo: {final_extract.get('ratingOnly','n.d.')}. "
                 f"Pannello: {review_open_evidence or 'non confermato'}. "
+                + ("Screenshot diagnostico locale: "+screenshot_path+". " if screenshot_path else "")
                 + ("Il frontend non ha reso disponibili altri testi dopo i tentativi; campione incompleto. " if sample_quality=="limited" else "")
                 + "Nessuna ricorrenza = nessuna ricorrenza dimostrata nel campione, NON assenza di punti di forza."
             )[:900],
