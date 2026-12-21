@@ -6586,7 +6586,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
     }
   }
 
-  async function managePortalSession(portalId: LoginPortalId, action: "start" | "finish") {
+  async function managePortalSession(portalId: LoginPortalId | "reviews", action: "start" | "finish") {
     if (portalSessionBusy) return;
     setPortalSessionBusy(portalId);
     try{
@@ -6758,7 +6758,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
   }
 
   async function startSpecialistAgent(agentId: SpecialistAgentId, trackProgress = true, sessionMode: "public" | "account" = "public", onAccepted?: () => void) {
-    const selectedSessionMode: "public" | "account" = ["expedia","vrbo","holidu"].includes(agentId) ? "account" : sessionMode;
+    let selectedSessionMode: "public" | "account" = ["expedia","vrbo","holidu"].includes(agentId) ? "account" : sessionMode;
     if (specialistBusy[agentId]) return;
     const propertyId = activeAuditData.id;
     setSpecialistBusy((old) => ({...old,[agentId]:true}));
@@ -6782,6 +6782,18 @@ export default function App({ consultantName = "" }: { consultantName?: string }
         }
       }
       await requireSpecialistAccountProfiles([agentId]);
+      if(agentId==="reviews"){
+        const response=await fetch(localAgentUrl("/api/portal-session/status"),{mode:"cors",cache:"no-store"});
+        if(!response.ok) throw new Error("Impossibile verificare il profilo Google di Ipazia.");
+        const data=await response.json() as {sessions?:Record<string,PortalSessionState>};
+        const sessions=data.sessions||{};
+        setPortalSessions(sessions);
+        const google=sessions.reviews;
+        if(["queued","open","authenticating","awaiting_user"].includes(google?.state||"")){
+          throw new Error("Chiudi e conserva il Chrome di Ipazia prima della scansione.");
+        }
+        if(google?.profileSaved) selectedSessionMode="account";
+      }
       const readiness = await fetch(localAgentUrl("/api/agents/config"),{mode:"cors",cache:"no-store"});
       if (!readiness.ok) {
         const detail = await readiness.json().catch(()=>({})) as {error?:string};
@@ -11572,6 +11584,15 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                         </div>}
 
 
+                        {agent.id==="reviews" && <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-current/15 pt-2">
+                          <button type="button" disabled={Boolean(portalSessionBusy)||working||localPilotRunning}
+                            onClick={()=>void managePortalSession("reviews",["queued","open"].includes(portalSessions.reviews?.state||"")?"finish":"start")}
+                            className="rounded-lg border border-current/30 bg-white/85 px-2.5 py-2 text-[10px] font-black text-[#23124A] disabled:opacity-40">
+                            {portalSessionBusy==="reviews"?"Attendi...":["queued","open"].includes(portalSessions.reviews?.state||"")?"Chiudi e conserva":"Apri accesso Google"}
+                          </button>
+                          <span className="text-[10px] font-semibold">{portalSessions.reviews?.profileSaved?"Profilo Google locale presente · accesso da verificare durante la scansione":"Google pubblico · elenco potenzialmente limitato"}</span>
+                          <p className="w-full text-[10px]">Accedi personalmente nel Chrome dedicato e chiudi da Velora. Il profilo viene riutilizzato da Ipazia; nessuna password acquisita. Se Google richiede nuovamente accesso, ripeti la preparazione.</p>
+                        </div>}
                         {agent.id==="holidu" && <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-current/15 pt-2">
                           <button type="button" onClick={captureHoliduFromChrome}
                             className="rounded-lg bg-[#23124A] px-2.5 py-2 text-[10px] font-black text-white">Acquisisci da Chrome</button>
