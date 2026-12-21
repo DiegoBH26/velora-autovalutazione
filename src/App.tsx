@@ -3853,6 +3853,7 @@ type BrowserPilotResult = {
   discoveredSources?: Record<string, DiscoveredPilotSource>;
   otaProfiles?: Record<string, BrowserPilotOtaProfile>;
   reputation?: BrowserPilotReputation;
+  bookingReputation?: BrowserPilotReputation;
   photoAudit?: BrowserPilotPhotoAudit;
   discoveryProgress?: {
     stage?: string;
@@ -4023,6 +4024,7 @@ function mergeBrowserPilotResults(previous: BrowserPilotResult | null | undefine
     discoveredSources: { ...(previous.discoveredSources || {}), ...(next.discoveredSources || {}) },
     otaProfiles: { ...(previous.otaProfiles || {}), ...(next.otaProfiles || {}) },
     reputation: next.reputation?.status ? next.reputation : previous.reputation,
+    bookingReputation: next.bookingReputation?.status ? next.bookingReputation : previous.bookingReputation,
     photoAudit: next.photoAudit?.status ? next.photoAudit : previous.photoAudit,
     siteTraffic: next.siteTraffic?.status ? next.siteTraffic : previous.siteTraffic,
     roomReferences: next.roomReferences?.length ? next.roomReferences : previous.roomReferences,
@@ -6143,6 +6145,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
           ? parsed.otaProfiles
           : undefined,
         reputation: parsed.reputation && typeof parsed.reputation === "object" ? parsed.reputation : undefined,
+        bookingReputation: parsed.bookingReputation,
         photoAudit: parsed.photoAudit && typeof parsed.photoAudit === "object" ? parsed.photoAudit : undefined,
         roomReferences: Array.isArray(parsed.roomReferences) ? parsed.roomReferences.slice(0, 60) : undefined,
         observations: parsed.observations
@@ -6853,6 +6856,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                     createdAt:sameProperty?previous.createdAt:(specialistPartial.createdAt||new Date().toISOString()),
                     observations:sameProperty?previous.observations:[],
                     reputation:agentId==="reviews"?(specialistPartial.reputation||{}):(sameProperty?previous.reputation:undefined),
+                    bookingReputation:specialistPartial.bookingReputation||(sameProperty?previous.bookingReputation:undefined),
                     otaProfiles:{...(sameProperty?previous.otaProfiles:{}),...(specialistPartial.otaProfiles||{})},
                     photoAudit:agentId==="official_site"?(specialistPartial.photoAudit||{}):(sameProperty?previous.photoAudit:undefined),
                     bookingEngine:agentId==="official_site"?(specialistPartial.bookingEngine):(sameProperty?previous.bookingEngine:undefined),
@@ -6890,6 +6894,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                     discoveredSources:{...(previous?.propertyId===propertyId?previous.discoveredSources:{}),...(partial.discoveredSources||{})},
                     otaProfiles:{...(previous?.propertyId===propertyId?previous.otaProfiles:{}),...(partial.otaProfiles||{})},
                     reputation:previous?.propertyId===propertyId?previous.reputation:partial.reputation,
+                    bookingReputation:agentId==="booking"?partial.bookingReputation:(previous?.propertyId===propertyId?previous.bookingReputation:partial.bookingReputation),
                     photoAudit:previous?.propertyId===propertyId?previous.photoAudit:partial.photoAudit,
                     bookingReferenceStays:agentId==="booking"?(partial.bookingReferenceStays||[]):
                       (previous?.propertyId===propertyId?previous.bookingReferenceStays:[])
@@ -7642,8 +7647,30 @@ export default function App({ consultantName = "" }: { consultantName?: string }
 
   const ratingChannels=verifiedRatingChannels(
     browserPilotResult?.propertyId===activeAuditData.id?browserPilotResult:null);
-  const averageRating=ratingChannels.length?
-    ratingChannels.reduce((sum,p)=>sum+p.normalized,0)/ratingChannels.length:null;
+  const reputationResult=browserPilotResult?.propertyId===activeAuditData.id?browserPilotResult:null;
+  const reviewPlatforms=[
+    {id:"google",label:"Google",review:reputationResult?.reputation},
+    {id:"booking",label:"Booking.com",review:reputationResult?.bookingReputation},
+  ];
+  const reviewedRatings=ratingChannels.filter(p=>["google","booking"].includes(p.id));
+  const allCountsKnown=reviewedRatings.length>0&&reviewedRatings.every(p=>p.reviewCount!=null&&p.reviewCount>0);
+  const reviewTotal=allCountsKnown?reviewedRatings.reduce((s,p)=>s+(p.reviewCount||0),0):null;
+  const averageRating=reviewTotal?reviewedRatings.reduce((sum,p)=>sum+p.normalized*2*(p.reviewCount||0),0)/reviewTotal:null;
+  const reviewSampleTotal=reviewPlatforms.reduce((sum,p)=>sum+(p.review?.sampleSize||0),0);
+  const consolidatedThemes=(kind:"strengths"|"weaknesses")=>{
+    const groups=new Map<string,{theme:string;count:number;sources:string[];examples:string[];action?:string}>();
+    reviewPlatforms.forEach(p=>(p.review?.[kind]||[]).forEach(item=>{
+      const key=item.theme;
+      const row=groups.get(key)||{theme:key,count:0,sources:[],examples:[],action:item.action};
+      row.count+=item.count;
+      row.sources.push(p.label+": "+item.count);
+      row.examples.push(...(item.examples||[]).slice(0,4).map(example=>p.label+": "+example));
+      groups.set(key,row);
+    }));
+    return [...groups.values()].sort((a,b)=>b.count-a.count);
+  };
+  const reputationStrengths=consolidatedThemes("strengths");
+  const reputationWeaknesses=consolidatedThemes("weaknesses");
 
   const directCommercial=browserPilotResult?.propertyId===activeAuditData.id
     ?browserPilotResult.directCommercialAudit:undefined;
@@ -12106,6 +12133,8 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                           technical_block:"Problema tecnico segnalato",
                           identity_rejected:"Scheda di un'altra struttura scartata",
                           manual_presence:"Segnalazione manuale della presenza OTA",
+                          reputation_shared:"Minerva · Recensioni Booking condivise",
+                          reputation_integrated:"Ipazia · Recensioni integrate",
                           help_request:"Richiesta di aiuto tra agenti",
                           help_reply:"Risposta tecnica condivisa",
                           review_decision:"Giove · Controllo e limiti operativi"
@@ -12731,36 +12760,51 @@ export default function App({ consultantName = "" }: { consultantName?: string }
           
           <p className="mt-2 text-[10px] leading-4 text-[#50627F]"><b>Come leggere la tabella:</b> “Tariffe rilevate” significa che Velora ha letto importi reali sulla scheda OTA per le date testate. “Camera e prezzo validati” significa che il parser ha associato l’importo alla relativa camera; il confronto tra OTA richiede ancora condizioni omogenee, tasse e stessa unità. “Prezzi rilevati · attribuzione da verificare” significa che gli importi sono presenti, ma non sono ancora collegati con sufficiente certezza a camera e piano tariffario. “Non verificato” compare solo quando quel mese/canale non è stato ancora controllato.</p>
           <div className="mt-3 space-y-1">{[...availabilityProbes].reverse().slice(0, 12).map((probe) => <div key={probe.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5DDF1] px-3 py-2 text-[11px] text-[#23124A]"><span><b>{activeAuditData.otaPresence.find((channel) => channel.id === probe.otaId)?.platform ?? probe.otaId}</b> · {probe.stayDate} · {AVAILABILITY_LABELS[probe.status]} · {probe.roomType}, {probe.guests} ospiti · rilevato {new Date(probe.observedAt).toLocaleString("it-IT")}{probe.note ? ` · ${probe.note}` : ""}</span><button type="button" onClick={() => removeAvailabilityProbe(probe.id)} className="rounded-md border border-rose-200 px-2 py-1 font-black text-rose-700">Elimina</button></div>)}</div>
-          <details data-audit-block="recensioni" open={workspaceSection==="recensioni"} className="my-4 rounded-2xl border border-[#E5DDF1] bg-white"><summary className="cursor-pointer select-none p-4 text-sm font-black text-[#23124A]">Recensioni online e qualità fotografica · apri/chiudi</summary><div className="px-4 pb-4"><h3 className="mt-6 text-lg font-black text-[#23124A]">Recensioni Google e qualità fotografica</h3>
+          <details data-audit-block="recensioni" open={workspaceSection==="recensioni"} className="my-4 rounded-2xl border border-[#E5DDF1] bg-white"><summary className="cursor-pointer select-none p-4 text-sm font-black text-[#23124A]">Recensioni online e qualità fotografica · apri/chiudi</summary><div className="px-4 pb-4"><h3 className="mt-6 text-lg font-black text-[#23124A]">Reputazione online e qualità fotografica</h3>
           <p className="mt-1 text-xs leading-5 text-[#50627F]">Velora distingue temi ricorrenti positivi e negativi, segnalazioni isolate ed esempi concreti del campione pubblico. Il punteggio fotografico automatico usa soltanto segnali frontend osservabili; luce, styling e composizione restano esplicitamente separati finché non vengono valutati visivamente.</p>
 
-          {browserPilotResult?.propertyId === activeAuditData.id && (browserPilotResult.reputation?.status === "sampled" || ratingChannels.length>0) && <>
-            <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-5">
-              <div className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3">
-                <div className="text-[9px] font-black uppercase tracking-wider text-[#8064A2]">Rating medio · {ratingChannels.length} {ratingChannels.length===1?"piattaforma":"piattaforme"}</div>
-                <div className="mt-1 text-lg font-black text-[#23124A]">{averageRating!==null?averageRating.toFixed(2):"n.d."}/5</div>
-                <div className="mt-1 space-y-0.5 text-[10px] leading-4 text-[#50627F]">
-                  {ratingChannels.map(c=><div key={c.id} className="flex items-center justify-between gap-1">
-                    <span>{c.label}</span><b className="text-[#23124A]">{c.raw.toLocaleString("it-IT",{maximumFractionDigits:2})}/{c.scale}</b>
-                  </div>)}
-                </div>
-              </div>
-              <div className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3"><div className="text-[9px] font-black uppercase tracking-wider text-[#8064A2]">Recensioni Google</div><div className="mt-1 text-lg font-black text-[#23124A]">{browserPilotResult.reputation?.reviewCount ?? "n.d."}</div></div>
-              <div className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3"><div className="text-[9px] font-black uppercase tracking-wider text-[#8064A2]">Campione testuale</div><div className="mt-1 text-lg font-black text-[#23124A]">{browserPilotResult.reputation?.sampleSize ?? 0}</div></div>
-              <div className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3"><div className="text-[9px] font-black uppercase tracking-wider text-[#8064A2]">Forze ricorrenti</div><div className="mt-1 text-lg font-black text-[#23124A]">{browserPilotResult.reputation?.strengths?.length ?? 0}</div></div>
-              <div className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3"><div className="text-[9px] font-black uppercase tracking-wider text-[#8064A2]">Criticità ricorrenti</div><div className="mt-1 text-lg font-black text-[#23124A]">{browserPilotResult.reputation?.weaknesses?.length ?? 0}</div></div>
-            </div>
-            <div className="mt-2 rounded-xl border border-[#E5DDF1] bg-white px-3 py-2 text-[10px] leading-5 text-[#50627F]">
-              <b className="text-[#23124A]">Copertura del campione:</b>{" "}
-              {browserPilotResult.reputation?.sampleSize ?? 0} recensioni testuali analizzate su {browserPilotResult.reputation?.reviewCount ?? "n.d."} recensioni pubbliche
-              {browserPilotResult.reputation?.reviewCount && browserPilotResult.reputation?.sampleSize !== undefined
-                ? ` · ${Math.round(((browserPilotResult.reputation?.sampleSize || 0) / browserPilotResult.reputation?.reviewCount) * 100)}%`
-                : ""}.
-              {" "}Forze e criticità descrivono esclusivamente il campione effettivamente letto.
-              {browserPilotResult.reputation?.sampleQuality==="limited" && <span className="ml-1 font-bold text-amber-800">Campione limitato: le ricorrenze possono non emergere nonostante recensioni positive esistenti.</span>}
-              {browserPilotResult.reputation?.panelOpened===false && <span className="ml-1 font-bold text-amber-800">L'apertura del pannello recensioni Google non è stata confermata.</span>}
-            </div>
-          </>}
+          <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+            {reviewPlatforms.map(p=>{
+              const rating=reviewedRatings.find(r=>r.id===p.id);
+              const total=p.review?.reviewCount??rating?.reviewCount;
+              const sample=p.review?.sampleSize;
+              return <div key={p.id} className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3">
+                <div className="text-xs font-black text-[#23124A]">{p.label}</div>
+                <div className="mt-1 text-xl font-black text-[#23124A]">{rating?rating.raw.toLocaleString("it-IT")+"/"+rating.scale:"n.d."}</div>
+                <p className="text-xs text-[#50627F]">Recensioni pubblicate: {total??"n.d."} · Testi analizzati: {sample??"da acquisire"}
+                {total&&sample!=null?" ("+Math.round(sample/total*100)+"%)":""}</p>
+                <p className="text-xs text-[#50627F]">Punti di forza ricorrenti: {p.review?.strengths?.length??"n.d."} · Criticità ricorrenti: {p.review?.weaknesses?.length??"n.d."}</p>
+                {p.review?.sampleQuality==="limited"&&<p className="mt-1 text-xs text-[#50627F]">Campione limitato: le ricorrenze possono non emergere nonostante recensioni positive esistenti.</p>}
+                {!sample&&<p className="mt-1 text-xs text-[#50627F]">{p.id==="booking"?"Testi in attesa di Minerva o non accessibili":"Campione Google non acquisito"}{p.review?.status?" · "+p.review.status:""}</p>}
+              </div>;
+            })}
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-5">
+            {[
+              ["Rating ponderato /10",averageRating===null?"n.d.":averageRating.toFixed(2)],
+              ["Recensioni pubblicate",reviewTotal??"n.d."],
+              ["Campione testuale",reviewSampleTotal],
+              ["Forze ricorrenti",reputationStrengths.length],
+              ["Criticità ricorrenti",reputationWeaknesses.length],
+            ].map(([label,value])=><div key={label} className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3"><div className="text-[10px] font-black text-[#50627F]">{label}</div><div className="mt-1 text-lg font-black text-[#23124A]">{value}</div></div>)}
+          </div>
+          <p className="mt-2 text-[10px] text-[#50627F]">Rating ponderato sulle recensioni pubblicate delle piattaforme con rating e conteggio verificati; non è il voto ufficiale di una piattaforma. I campioni non sono rappresentativi di tutti gli ospiti.</p>
+          <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
+            {([["Punti di forza ricorrenti",reputationStrengths],["Criticità ricorrenti",reputationWeaknesses]] as const).map(([label,rows])=><div key={label} className="rounded-xl border border-[#E5DDF1] p-3">
+              <h4 className="text-xs font-black text-[#23124A]">{label}</h4>
+              {!rows.length&&<p className="mt-2 text-xs text-[#50627F]">Nessun tema ricorrente verificato nel campione disponibile.</p>}
+              {rows.map(item=><div key={item.theme} className="mt-3 border-t border-[#E5DDF1] pt-2 text-xs text-[#50627F]">
+                <b className="text-[#23124A]">{item.theme} · {item.count} ricorrenze</b><p>{item.sources.join(" · ")}{item.sources.length>1?" · Presente su entrambe le piattaforme":""}</p>
+                {item.examples.map((example,i)=><p key={i} className="mt-1">“{example}”</p>)}
+                {item.action&&<p className="mt-1 font-bold">Azione: {item.action}</p>}
+              </div>)}
+            </div>)}
+          </div>
+          <div className="mt-3 rounded-xl border border-[#E5DDF1] p-3 text-xs text-[#50627F]">
+            <h4 className="font-black text-[#23124A]">Segnali isolati per piattaforma</h4>
+            {reviewPlatforms.map(p=><div key={p.id} className="mt-2"><b>{p.label}</b>{(["positiveSignals","isolatedSignals"] as const).flatMap(kind=>(p.review?.[kind]||[]).map(item=><p key={kind+item.theme} className="mt-1">{kind==="positiveSignals"?"Positivo":"Da monitorare"} · {item.theme}{item.examples?.length?" · “"+item.examples[0]+"”":""}</p>))}</div>)}
+          </div>
+          <p className="mt-3 text-xs font-bold text-[#50627F]">Note operative Google (modificabili) e qualità fotografica</p>
 
           <div className="mt-4 grid grid-cols-1 gap-x-4 gap-y-4 lg:grid-cols-2">
             {([
