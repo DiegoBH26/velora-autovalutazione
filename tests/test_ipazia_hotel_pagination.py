@@ -116,6 +116,15 @@ class IpaziaHotelPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("await configure_hotel_review_panel()",initial)
         self.assertIn("await read_google_review_summary()",initial)
 
+    def test_pagination_does_not_reset_source_or_sort_and_checks_new_texts(self):
+        function=ast.get_source_segment(SOURCE,GOOGLE)
+        block=function.split("selected=await advance_google_review_page()",1)[1].split("if (stagnant>=4",1)[0]
+        self.assertNotIn("await configure_hotel_review_panel()",block)
+        self.assertIn("before_keys=set(collected_reviews)",block)
+        self.assertIn("await read_visible_google_reviews()",block)
+        self.assertIn("pagination_no_progress>=2",block)
+        self.assertIn("ipazia_dopo_vedi_altre.png",block)
+
     def test_explicit_bottom_pagination_and_source_separation(self):
         function=ast.get_source_segment(SOURCE,GOOGLE)
         self.assertIn('feed.get("total",0)-30',function)
