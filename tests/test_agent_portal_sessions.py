@@ -53,6 +53,21 @@ class PortalSessionTest(unittest.TestCase):
         self.assertIn("PORTAL_SESSIONS.has_saved_profile(agent_id)",self.server)
         self.assertIn('session.get("state") in {"open","queued","awaiting_user","authenticating"}',self.server)
 
+    def test_ipazia_manual_google_profile_is_separate_and_never_uses_vault(self):
+        self.assertIn('"home":"https://www.google.com/maps/"',self.module)
+        self.assertIn('return False if portal=="reviews"',self.module)
+        self.assertIn('if session_mode=="account" and agent_id=="reviews":',self.server)
+        self.assertIn('PORTAL_SESSIONS.profile_dir("reviews")',self.server)
+        self.assertIn('if portal_id=="reviews" or portal_id not in LOGIN_PORTALS:',self.server)
+        self.assertIn('managePortalSession("reviews"',self.app)
+        self.assertIn('if(google?.profileSaved) selectedSessionMode="account";',self.app)
+        network=(ROOT/"velora_agent_network.py").read_text(encoding="utf-8")
+        self.assertIn("google_reputation_observation(google_context",network)
+        self.assertIn("await google_context.close()",network)
+        pilot=(ROOT/"browser_audit_pilot.py").read_text(encoding="utf-8")
+        self.assertIn('"googleLoginRequired":google_login_required',pilot)
+        self.assertIn("Google richiede accesso per le altre recensioni",pilot)
+
     def test_windows_updater_includes_file(self):
         self.assertIn("velora_portal_sessions.py.new",self.updater)
         self.assertIn('move /Y "velora_portal_sessions.py.new"',self.updater)
