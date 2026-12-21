@@ -12752,6 +12752,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         pagination_attempts=0
         pagination_diagnostics=[]
         pagination_no_progress=0
+        google_login_required=False
         try:
             initial_feed=await locate_google_review_feed()
             if initial_feed.get("cards",0)<=5 and not hotel_panel:
@@ -12834,6 +12835,14 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         # Wait for the public UI to render the next batch.
                         state={}
                         for wait_pass in range(10):
+                            google_login_required=await page.evaluate(r"""() => {
+                              const host=location.hostname.toLowerCase();
+                              if(host==="accounts.google.com")return true;
+                              const text=document.body?.innerText||"";
+                              return /accedi per usare al meglio google maps|sign in to (?:get the most out of|make the most of) google maps/i.test(text);
+                            }""")
+                            if google_login_required:
+                                break
                             state=await hotel_review_controls()
                             visible_source=str(state.get("source") or "").strip()
                             if visible_source:
@@ -12856,7 +12865,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         pagination_diagnostics.append({"control":selected,"newTexts":added,
                             "source":source_filter,"url":page.url[:300],"browserPages":len(context.pages),
                             "cards":after_feed.get("cards"),"top":after_feed.get("top"),
-                            "total":after_feed.get("total"),"limitedViewNotice":bool(public_notice)})
+                            "total":after_feed.get("total"),"limitedViewNotice":bool(public_notice),"loginRequired":google_login_required})
                         if not added and debug_dir is not None:
                             try:
                                 dest=Path(debug_dir)
@@ -12864,6 +12873,9 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                                 await page.screenshot(path=str(dest/"ipazia_dopo_vedi_altre.png"),full_page=False,timeout=5000)
                             except Exception:
                                 pass
+                        if google_login_required:
+                            stop_reason="Google richiede accesso per le altre recensioni: prepara o rinnova il profilo Chrome di Ipazia"
+                            break
                         await read_google_review_summary()
                         pagination_no_progress=0 if added else pagination_no_progress+1
                         if pagination_no_progress>=2:
@@ -13039,7 +13051,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
             "hotelReviewPanel":hotel_panel,
-            "reviewReaderRevision":"ipazia-public-review-view-r4-20261221",
+            "reviewReaderRevision":"ipazia-google-account-r5-20261221",
+            "googleLoginRequired":google_login_required,
             "sampleTarget":target,"sampleTargetPct":50 if review_count else None,
             "sampleTargetReached":target_reached,"stopReason":stop_reason,
             "workflowSteps":workflow_steps,
