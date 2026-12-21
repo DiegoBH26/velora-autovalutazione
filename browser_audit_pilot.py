@@ -12486,7 +12486,10 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     if source_filter!="Google":
                         await page.keyboard.press("Escape")
                     break
-                for selector in ("button:has-text('Più pertinenti')","[role='combobox']:has-text('Più pertinenti')","[role='button']:has-text('Più pertinenti')","button:has-text('Most relevant')","[role='combobox']:has-text('Most relevant')","[role='button']:has-text('Most relevant')"):
+                # Match the recorded operator path: keep the current order,
+                # rather than changing the sort after selecting Google.
+                sort_filter="predefinito (percorso operatore)"
+                for selector in ():
                     loc=page.locator(selector).first
                     if not await loc.is_visible(timeout=250):
                         continue
@@ -12714,7 +12717,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 const row={id,source:'google',text:text.slice(0,3500),stars:starMatch?Number(starMatch[1].replace(',','.')):null,date:clean(dateNode?.textContent).slice(0,100),hasResponse:!!card.querySelector('.CDe7pd,[data-review-owner-response]')};
                 if(!byId.has(key)||byId.get(key).text.length<row.text.length)byId.set(key,row);
               }
-              const out=[...byId.values()].slice(0,100);
+              const out=[...byId.values()];
               return {rows:out,rawNodes:raw.length,uniqueCards:candidates.size,ratingOnly,discarded,otherSource};
             }""",{"hotelPanel":hotel_panel,"googleSelected":source_filter=="Google"})
             except Exception as exc:
@@ -12759,8 +12762,15 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         continue
             return ""
 
+        def google_review_target(total):
+            return max(1,(int(total)+1)//2) if isinstance(total,(int,float)) and total>0 else 50
+
         collected_reviews={}
         extraction_diagnostics=[]
+        workflow_steps=[{"step":"scheda","verified":True},{"step":"recensioni","verified":bool(opened)},
+                        {"step":"filtro Google","verified":source_filter=="Google" if hotel_panel else None}]
+        stop_reason="limite operativo della scansione"
+        deadline=asyncio.get_running_loop().time()+480
         scroll_diagnostics=[]
         full_panel_retry=False
         pagination_attempts=0
@@ -12784,7 +12794,10 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         stagnant=0
         previous_card_count=0
         scroll_passes=0
-        for _ in range(55):
+        for _ in range(600):
+            if asyncio.get_running_loop().time()>=deadline:
+                stop_reason="tempo operativo esaurito"
+                break
             try:
                 feed=await locate_google_review_feed()
                 # Expand visible reviews before retaining them, so a virtualized
@@ -12807,7 +12820,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
                     if key and len(str(row.get('text') or ''))>=len(str((collected_reviews.get(key) or {}).get('text') or '')):
                         collected_reviews[key]=row
-                if len(collected_reviews)>=100:
+                if len(collected_reviews)>=google_review_target(review_count):
+                    stop_reason="obiettivo 50% raggiunto" if review_count else "campione di riferimento raggiunto"
                     break
                 cards=page.locator(card_selector)
                 count=await cards.count()
@@ -12830,7 +12844,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         await read_google_review_summary()
                         stagnant=0
                         continue
-                if stagnant>=2 and feed.get("found") and feed.get("top",0)+feed.get("height",0)>=feed.get("total",0)-30 and pagination_attempts<25:
+                if stagnant>=2 and feed.get("found") and feed.get("top",0)+feed.get("height",0)>=feed.get("total",0)-30 and pagination_attempts<600:
                     pagination_attempts+=1
                     selected=await advance_google_review_page()
                     if selected:
@@ -12873,10 +12887,12 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         await read_google_review_summary()
                         pagination_no_progress=0 if added else pagination_no_progress+1
                         if pagination_no_progress>=2:
+                            stop_reason="nessun nuovo testo dopo il comando pubblico di caricamento"
                             break
                         stagnant=0
                         continue
-                if (stagnant>=4 and count>=100) or stagnant>=7 or len(collected_reviews)>=100:
+                if (stagnant>=4 and count>=100 and not hotel_panel) or stagnant>=7 or len(collected_reviews)>=google_review_target(review_count):
+                    stop_reason="nessun progresso nel pannello pubblico" if stagnant>=4 else "obiettivo campione raggiunto"
                     break
                 scroll_passes+=1
                 if feed.get("found"):
@@ -12884,13 +12900,10 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     # scrolling is bounded so intermediate virtual cards load.
                     # For hotel reviews, scroll the anchored panel directly
                     # first; mouse wheel is the fallback if the position stays put.
-                    if hotel_panel:
-                        await page.evaluate("""() => {const e=document.querySelector('[data-velora-review-feed]');if(e)e.scrollBy(0,Math.max(400,e.clientHeight*0.9));}""")
-                        await page.wait_for_timeout(700)
-                    else:
-                        await page.mouse.move(feed["x"],feed["y"])
-                        await page.mouse.wheel(0,max(350,int(feed["height"]*0.85)))
-                        await page.wait_for_timeout(1200)
+                    # Follow the same visible wheel operation as the operator.
+                    await page.mouse.move(feed["x"],feed["y"])
+                    await page.mouse.wheel(0,max(300,int(feed["height"]*0.75)))
+                    await page.wait_for_timeout(1500 if hotel_panel else 1200)
                     after=await locate_google_review_feed()
                     if after.get("found") and after.get("top")==feed.get("top"):
                         await page.mouse.move(after["x"],after["y"])
@@ -12969,7 +12982,13 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
             if key and len(str(row.get('text') or ''))>=len(str((collected_reviews.get(key) or {}).get('text') or '')):
                 collected_reviews[key]=row
-        reviews=list(collected_reviews.values())[:100]
+        target=google_review_target(review_count)
+        reviews=list(collected_reviews.values())[:target]
+        target_reached=len(reviews)>=target
+        if target_reached:
+            stop_reason="obiettivo 50% raggiunto" if review_count else "campione di riferimento raggiunto"
+        workflow_steps.append({"step":"scorrimento e raccolta","verified":bool(reviews),"texts":len(reviews)})
+        workflow_steps.append({"step":"obiettivo campione","verified":target_reached,"target":target,"reason":stop_reason})
         # If the hotel review summary could not be verified, do not claim
         # that the generic overview score is the Google-only aggregate.
         if (hotel_panel or any(x.get("otherSource",0)>0 for x in extraction_diagnostics) or final_extract.get("otherSource",0)>0) and rating_source!="riepilogo recensioni Google":
@@ -12983,7 +13002,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         review_ratio=(sample_count/review_count) if review_count else None
         sample_quality=(
             "no_text" if not sample_count else
-            "limited" if sample_count<50 and (review_ratio is None or review_ratio<0.8) else
+            "limited" if not target_reached else
             "sampled"
         )
         print(
@@ -13039,7 +13058,10 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
             "hotelReviewPanel":hotel_panel,
-            "reviewReaderRevision":"ipazia-hotel-after-click-r2-20261221",
+            "reviewReaderRevision":"ipazia-operator-flow-50pct-r3-20261221",
+            "sampleTarget":target,"sampleTargetPct":50 if review_count else None,
+            "sampleTargetReached":target_reached,"stopReason":stop_reason,
+            "workflowSteps":workflow_steps,
             "reviewSourceFilter":source_filter,
             "reviewSort":sort_filter,
             "overviewRating":overview_rating,
@@ -13055,7 +13077,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 f"Google Maps: scheda «{observed_name or name}»; "
                 f"rating {rating if rating is not None else 'n.d.'}; "
                 f"recensioni totali {review_count if review_count is not None else 'n.d.'}; "
-                f"campione testuale analizzato {len(reviews)}. "
+                f"campione testuale analizzato {len(reviews)} su obiettivo {target}. "
+                f"Esito obiettivo: {'raggiunto' if target_reached else 'non raggiunto'}; motivo: {stop_reason}. "
                 f"Copertura: {round(100*review_ratio,1) if review_ratio is not None else 'non calcolabile'}%; "
                 f"qualità campione: {sample_quality}; scorrimenti: {scroll_passes}. "
                 f"Layout hotel: {hotel_panel}; filtro fonte: {source_filter}; ordine: {sort_filter}; fonte rating: {rating_source}; tentativi pagina successiva: {pagination_attempts}. "
