@@ -447,11 +447,16 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
         if agent=="booking" and result.get("bookingReputation"):
             # Never keep text from a quarantined or unverified listing.
             booking_rep=result["bookingReputation"]
-            if booking_rep.get("status")=="sampled" and not any(
-                o.get("sourceIdentityVerified") is True
-                and not o.get("identityQuarantined") and not o.get("identityUnverified")
-                for o in observations):
+            # Review acquisition verifies the listing independently of offer
+            # availability; do not require a successful dated price search.
+            if booking_rep.get("status")=="sampled" and booking_rep.get("identityVerified") is not True:
                 result["bookingReputation"]={"source":"Booking.com","status":"identity_unverified","sampleSize":0}
+            if booking_rep.get("identityVerified") is True and isinstance(booking_rep.get("rating"),(int,float)) and booking_rep.get("ratingScale")==10:
+                result.setdefault("otaProfiles",{})["booking"]={
+                    "status":"sampled","rating":booking_rep["rating"],"ratingScale":10,
+                    "reviewCount":booking_rep.get("reviewCount"),"url":booking_rep.get("url"),
+                    "evidence":"Rating Booking acquisito sulla scheda verificata nella fase recensioni."
+                }
         result["sharedKnowledge"] = {
             "sourceAgent": agent, "propertyId": data["id"],
             "observedAt": _now(), "listingIdentityQuarantined": False,
