@@ -655,23 +655,21 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
                 "url":booking_url,"mode":"link dal sito",
                 "evidence":"Link Prenota identificato sulla homepage prima dell'audit completo.",
             }
-        if not int(direct_stays.get("searchedTotal") or 0):
-            # Quando il booking engine non ha ancora prodotto UNA ricerca,
-            # non aprire le pagine camere in un secondo Chrome visibile.
-            photos={"status":"deferred_until_direct_search",
-                    "evidence":["Audit fotografico rinviato: prima Leonardo deve "+
-                                "aprire Prenota, selezionare date e cercare camere."]}
-        else:
-            try:
-                async with async_playwright() as playwright:
-                    context=await pilot._launch_velora_context(playwright,profile,picture_data,"foto sito diretto",ghost)
-                    try:
-                        photos=await pilot.frontend_photo_audit(context,picture_data,{})
-                    finally:
-                        await context.close()
-            except Exception as exc:
-                photos={"status":"not_verified",
-                        "evidence":["Audit fotografico non concluso: "+type(exc).__name__]}
+        # Commercial search retains priority, but its outcome cannot gate
+        # a separate photo audit on the official site. The photo auditor
+        # checks its own robots permission; never bypass access restrictions.
+        try:
+            async with async_playwright() as playwright:
+                context=await pilot._launch_velora_context(playwright,profile,picture_data,"foto sito diretto",ghost)
+                try:
+                    photos=await pilot.frontend_photo_audit(context,picture_data,{})
+                finally:
+                    await context.close()
+        except Exception as exc:
+            photos={"status":"not_verified",
+                    "evidence":["Audit fotografico non concluso: "+type(exc).__name__]}
+        photos["independentOfCommercialSearch"]=True
+        photos["commercialSearchPerformed"]=bool(int(direct_stays.get("searchedTotal") or 0))
         # L'esito della vera ricerca commerciale prevale sulla sola ispezione
         # preliminare del motore fatta in una sessione separata.
         searched=int(direct_stays.get("searchedTotal") or 0)
