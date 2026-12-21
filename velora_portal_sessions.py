@@ -20,6 +20,8 @@ from playwright.async_api import async_playwright
 from velora_portal_credentials import WindowsPortalVault
 
 PORTALS = {
+    "reviews": {"name":"Ipazia","label":"Google Maps","home":"https://www.google.com/maps/",
+                "authentication":"Accesso Google esclusivamente manuale.","scraping":"manual_profile_opt_in"},
     "expedia": {
         "name": "Ercole", "label": "Expedia", "home": "https://www.expedia.it/",
         "authentication": "Email + codice temporaneo; inserimento manuale.",
@@ -80,7 +82,7 @@ class ManualPortalSessions:
     def has_credentials(self, portal: str) -> bool:
         if portal not in PORTALS:
             raise ValueError("Portale non supportato")
-        return bool(self.vault and self.vault.exists(portal))
+        return False if portal=="reviews" else bool(self.vault and self.vault.exists(portal))
 
 
     def firefox_test_status(self) -> dict:
