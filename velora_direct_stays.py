@@ -1620,10 +1620,20 @@ async def probe_direct_stays(url, rows, *, limit=4, ghost=False, site_url=None, 
         result["status"]="missing_engine_url"
         result["evidence"].append("URL del booking engine non valido.")
         return result
-    if robots_allowed(url,{}) is not True:
+    robot_cache={}
+    permission=await asyncio.to_thread(robots_allowed,url,robot_cache)
+    parsed=urlparse(url)
+    origin=parsed.scheme+"://"+parsed.netloc
+    robot_diagnostic=robot_cache.get(("robots_diagnostic",origin),{"url":origin+"/robots.txt"})
+    result["robotsDiagnostic"]={**robot_diagnostic,"allowed":permission}
+    if permission is not True:
         result["status"]="robots_unverified"
+        detail=("HTTP "+str(robot_diagnostic["httpStatus"]) if "httpStatus" in robot_diagnostic else
+                str(robot_diagnostic.get("error") or "nessuna risposta verificata"))
+        reason="regole robots.txt non consentono il percorso" if permission is False else "autorizzazione robots.txt non verificabile"
         result["evidence"].append(
-            "Booking engine non analizzabile: accesso robots.txt negato o non verificabile.")
+            "Booking engine individuato: "+url.split("?")[0]+". Ricerca non inviata: "+reason+
+            " ("+detail+"; "+robot_diagnostic["url"]+"). Nessuna deduzione su disponibilità o tariffe.")
         return result
     async with async_playwright() as pw:
         browser=await pw.chromium.launch(channel="chrome",headless=bool(ghost),
