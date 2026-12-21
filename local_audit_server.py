@@ -272,7 +272,7 @@ def agent_output(property_id,agent_id):
 # executable commands, credentials, browser control or cross-OTA navigation.
 # Giove can audit the exchange, which never overrides evidence from the portal.
 MAILBOX_LOCK=threading.RLock()
-MAILBOX_EVENT_TYPES={"manual_presence","direct_master","booking_reference","pricing_read_failure","pricing_observed","technical_block","help_request","help_reply","review_decision","identity_rejected"}
+MAILBOX_EVENT_TYPES={"manual_presence","direct_master","booking_reference","pricing_read_failure","pricing_observed","technical_block","help_request","help_reply","review_decision","identity_rejected","reputation_shared","reputation_integrated"}
 MAILBOX_LIMIT=120
 
 
@@ -299,7 +299,7 @@ def agent_mailbox_publish(property_id, sender, event_type, details, *, reset=Fal
             key:value for key,value in (details or {}).items()
             if key in {"propertyName","sourceRun","windows","date","status",
                        "roomCount","priceCount","observedPriceCount","technicalReason","ota","message",
-                       "recipient","strategy","decision"}
+                       "recipient","strategy","decision","rating","ratingScale","reviewCount","sampleSize","strengthCount","weaknessCount"}
             and isinstance(value,(str,int,float,bool,list))
         }
         # Only bounded scalar strings and compact date-window dictionaries.
@@ -536,6 +536,59 @@ def specialist_peer_consultation(property_id, agent_id, expected_name, stage, st
     return {"approved":True,"strategy":strategy,"maxAttempts":1}
 
 
+REPUTATION_HANDOFF_LOCK=threading.Lock()
+
+
+def integrate_booking_reputation(property_id, trigger):
+    """Ipazia reads Minerva's completed evidence for the same property; no browser."""
+    with REPUTATION_HANDOFF_LOCK:
+        try:
+            booking=json.loads(agent_output(property_id,"booking").read_text(encoding="utf-8"))
+            rep=booking.get("bookingReputation") or {}
+            if booking.get("propertyId")!=property_id or not rep.get("status"):
+                return
+        except (OSError,ValueError,TypeError):
+            return
+        source_run=str(booking.get("completedAt") or booking.get("createdAt") or "")
+        if trigger=="booking":
+            strong=", ".join(str(x.get("theme",""))+" ("+str(x.get("count",0))+")" for x in rep.get("strengths") or [])
+            weak=", ".join(str(x.get("theme",""))+" ("+str(x.get("count",0))+")" for x in rep.get("weaknesses") or [])
+            agent_mailbox_publish(property_id,"booking","reputation_shared",{
+                "recipient":"reviews","propertyName":booking.get("propertyName",""),
+                "sourceRun":source_run,"status":rep.get("status",""),
+                "rating":rep.get("rating"),"ratingScale":rep.get("ratingScale"),
+                "reviewCount":rep.get("reviewCount"),"sampleSize":rep.get("sampleSize",0),
+                "strengthCount":len(rep.get("strengths") or []),"weaknessCount":len(rep.get("weaknesses") or []),
+                "message":"Minerva a Ipazia: Booking · campione "+str(rep.get("sampleSize",0))+
+                    ". Forze: "+(strong or "non emerse")[:65]+". Criticità: "+(weak or "non emerse")[:65]+
+                    ". Dettagli nel risultato reputazione."
+            })
+        target=agent_output(property_id,"reviews")
+        try:
+            reviews=json.loads(target.read_text(encoding="utf-8"))
+            if reviews.get("propertyId")!=property_id:
+                return
+            # A renamed or wrongly associated listing must not contaminate Ipazia.
+            if reviews.get("propertyName") and booking.get("propertyName")!=reviews.get("propertyName"):
+                return
+            if reviews.get("bookingReputationSourceRun")==source_run:
+                return
+            reviews["bookingReputation"]=rep
+            reviews["bookingReputationSourceRun"]=source_run
+            if (booking.get("otaProfiles") or {}).get("booking",{}).get("status")=="sampled":
+                reviews.setdefault("otaProfiles",{})["booking"]=booking["otaProfiles"]["booking"]
+            tmp=target.with_suffix(".reputation-tmp")
+            tmp.write_text(json.dumps(reviews,ensure_ascii=False,indent=2),encoding="utf-8")
+            tmp.replace(target)
+            agent_mailbox_publish(property_id,"reviews","reputation_integrated",{
+                "recipient":"booking","sourceRun":source_run,"status":rep.get("status",""),
+                "sampleSize":rep.get("sampleSize",0),
+                "message":"Ipazia: dati di Minerva acquisiti. Campioni Google e Booking distinti, pronti per il confronto dei temi; nessuna seconda visita a Booking."
+            })
+        except (OSError,ValueError,TypeError):
+            return
+
+
 def agent_mailbox_result(property_id,agent_id):
     """Publish diagnostic facts, not an invented commercial availability verdict."""
     try:
@@ -555,7 +608,11 @@ def agent_mailbox_result(property_id,agent_id):
                 "message":"Leonardo: tariffe dirette trovate. Minerva, verifica esattamente queste date e questi ospiti senza spostarle.",
             },reset=True)
         return
+    if agent_id=="reviews":
+        integrate_booking_reputation(property_id,"reviews")
+        return
     if agent_id=="booking":
+        integrate_booking_reputation(property_id,"booking")
         locks=[row for row in result.get("bookingReferenceStays") or []
                if isinstance(row,dict) and row.get("status") in {
                    "initial_dates_available","shifted_to_available_booking_dates","direct_master_checked"}]
