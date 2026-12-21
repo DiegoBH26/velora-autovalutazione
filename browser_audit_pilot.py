@@ -12378,7 +12378,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
               const controls=[...document.querySelectorAll('button,[role="combobox"],select,[role="button"],input,[role="searchbox"],[contenteditable="true"]')].filter(visible);
               const search=controls.find(e=>searchRx.test(label(e)));
               const sort=controls.find(e=>sortRx.test(label(e))&&label(e).length<120);
-              const source=controls.find(e=>sourceRx.test(label(e))&&label(e).length<120);
+              const source=controls.find(e=>sourceRx.test(label(e))&&label(e).length<120)
+                ||controls.find(e=>/^(?:Google|Solo Google)(?:\s*\([\d.,]+\))?$/i.test(clean(e.innerText||e.getAttribute('aria-label')))&&e.getAttribute('role')!=='option'&&(e.getAttribute('aria-haspopup')||e.getAttribute('role')==='combobox'||e.tagName==='BUTTON'));
               const summary=[...document.querySelectorAll('h2,h3,[role="heading"],div,span')].find(e=>visible(e)&&e.children.length<=1&&summaryRx.test(clean(e.innerText||e.textContent))&&clean(e.innerText||e.textContent).length<90);
               const found=Boolean((search&&sort)||(search&&source)||(sort&&source)||(summary&&search)||(summary&&sort));
               return {found,search:search?label(search):'',sort:sort?label(sort):'',source:source?label(source):'',summary:!!summary,controls:controls.map(label).filter(t=>t&&t.length<120).slice(0,45)};
@@ -12393,7 +12394,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 # The review source selector is a filter, not an expand-list
                 # button. Select Google only if that explicit option is offered.
                 for selector in ("button:has-text('Tutte le recensioni')","button:has-text('Tutte le recen')","[role='combobox']:has-text('Tutte le recen')",
-                                 "button:has-text('All reviews')","[role='combobox']:has-text('All reviews')"):
+                                 "[role='button']:has-text('Tutte le recen')","button[aria-label*='tutte le recen' i]","[role='combobox'][aria-label*='recension' i]",
+                                 "button:has-text('All reviews')","[role='combobox']:has-text('All reviews')","[role='button']:has-text('All reviews')"):
                     loc=page.locator(selector).first
                     if not await loc.is_visible(timeout=300):
                         continue
@@ -12429,7 +12431,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     if source_filter!="Google":
                         await page.keyboard.press("Escape")
                     break
-                for selector in ("button:has-text('Più pertinenti')","[role='combobox']:has-text('Più pertinenti')","button:has-text('Most relevant')","[role='combobox']:has-text('Most relevant')"):
+                for selector in ("button:has-text('Più pertinenti')","[role='combobox']:has-text('Più pertinenti')","[role='button']:has-text('Più pertinenti')","button:has-text('Most relevant')","[role='combobox']:has-text('Most relevant')","[role='button']:has-text('Most relevant')"):
                     loc=page.locator(selector).first
                     if not await loc.is_visible(timeout=250):
                         continue
@@ -12616,7 +12618,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 const starMatch=(clean(starNode?.getAttribute('aria-label'))||scoreLine).match(/([1-5](?:[.,]\d)?)/);
                 const sourceHeader=String(card.innerText||'').split(/\n+/).map(clean).slice(0,10).join(' ');
                 const externalLink=[...card.querySelectorAll('a[href]')].some(a=>/continua a leggere su|read more on|continue reading on/i.test(clean(a.innerText||a.getAttribute('aria-label')))&&/booking|tripadvisor|expedia|agoda|hotels\.com/i.test((a.href||'')+' '+(a.innerText||'')));
-                if(externalLink||/\b(?:su|on|from)\s+(?:booking(?:\.com)?|tripadvisor|expedia|agoda|hotels\.com)\b/i.test(sourceHeader)){otherSource++;continue;}
+                const externalPreview=/\b(?:continua a leggere su|read more on|continue reading on)\b/i.test(clean(card.innerText||''));
+                if(externalLink||externalPreview||/\b(?:su|on|from)\s+(?:booking(?:\.com)?|tripadvisor|expedia|agoda|hotels\.com)\b/i.test(sourceHeader)){otherSource++;continue;}
                 if(hotelPanel&&!googleSelected){
                   // The hotel feed can mix OTA reviews with Google comments.
                   // Never count an OTA review twice in Google and Booking.
@@ -12863,6 +12866,11 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             if key and len(str(row.get('text') or ''))>=len(str((collected_reviews.get(key) or {}).get('text') or '')):
                 collected_reviews[key]=row
         reviews=list(collected_reviews.values())[:100]
+        # If the hotel review summary could not be verified, do not claim
+        # that the generic overview score is the Google-only aggregate.
+        if (hotel_panel or any(x.get("otherSource",0)>0 for x in extraction_diagnostics) or final_extract.get("otherSource",0)>0) and rating_source!="riepilogo recensioni Google":
+            rating=None
+            rating_source="rating Google non confermato; valore panoramica separato"
 
         # Un campione non rappresentativo non significa assenza di punti di
         # forza: conserva i positivi isolati e segnala la copertura reale.
