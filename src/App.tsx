@@ -12775,17 +12775,18 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                 {total&&sample!=null?" ("+Math.round(sample/total*100)+"%)":""}</p>
                 <p className="text-xs text-[#50627F]">Punti di forza ricorrenti: {p.review?.strengths?.length??"n.d."} · Criticità ricorrenti: {p.review?.weaknesses?.length??"n.d."}</p>
                 {p.review?.sampleQuality==="limited"&&<p className="mt-1 text-xs text-[#50627F]">Campione limitato: le ricorrenze possono non emergere nonostante recensioni positive esistenti.</p>}
-                {!sample&&<p className="mt-1 text-xs text-[#50627F]">{p.id==="booking"?"Testi in attesa di Minerva o non accessibili":"Campione Google non acquisito"}{p.review?.status?" · "+p.review.status:""}</p>}
+                {!sample&&<p className="mt-1 text-xs text-[#50627F]">{p.id==="booking"?"Testi Booking non acquisiti":"Campione Google non acquisito"}{p.review?.status?" · "+p.review.status:""}</p>}
+                {p.review?.evidence&&<p className="mt-1 text-[10px] text-[#50627F]">{p.review.evidence}</p>}
               </div>;
             })}
           </div>
           <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-5">
             {[
-              ["Rating medio ponderato /10",averageRating===null?"n.d.":averageRating.toFixed(2)],
+              ["Rating medio ponderato /10"+(reviewedRatings.length===1?" · solo "+reviewedRatings[0].label:""),averageRating===null?"n.d.":averageRating.toFixed(2)],
               ["Recensioni pubblicate",reviewTotal??"n.d."],
               ["Campione testuale",reviewSampleTotal],
-              ["Forze ricorrenti",reputationStrengths.length],
-              ["Criticità ricorrenti",reputationWeaknesses.length],
+              ["Forze ricorrenti",reviewSampleTotal?reputationStrengths.length:"n.d."],
+              ["Criticità ricorrenti",reviewSampleTotal?reputationWeaknesses.length:"n.d."],
             ].map(([label,value])=><div key={label} className="rounded-xl border border-[#E5DDF1] bg-[#FBF9FF] p-3"><div className="text-[10px] font-black text-[#50627F]">{label}</div><div className="mt-1 text-lg font-black text-[#23124A]">{value}</div></div>)}
           </div>
           <p className="mt-2 text-[10px] text-[#50627F]">Rating ponderato sulle recensioni pubblicate delle piattaforme con rating e conteggio verificati; non è il voto ufficiale di una piattaforma. I campioni non sono rappresentativi di tutti gli ospiti.</p>
