@@ -2102,7 +2102,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if PORTAL_SESSIONS is None:
                     self._json(503,{"error":"Aggiorna l'agente Windows per verificare l'accesso."}); return
                 portal_id=str(payload.get("portalId") or "").strip().lower()
-                if portal_id not in LOGIN_PORTALS:
+                if portal_id=="reviews" or portal_id not in LOGIN_PORTALS:
                     self._json(400,{"error":"Portale non supportato"}); return
                 with AGENT_RUN_LOCK:
                     active=any(row.get("state") in {"running","queued"} for row in AGENT_RUNS.values())
@@ -2121,7 +2121,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if PORTAL_SESSIONS is None:
                     self._json(503,{"error":"Aggiorna l'agente locale per la verifica assistita."}); return
                 portal_id=str(payload.get("portalId") or "").strip().lower()
-                if portal_id not in LOGIN_PORTALS:
+                if portal_id=="reviews" or portal_id not in LOGIN_PORTALS:
                     self._json(400,{"error":"Portale non supportato"}); return
                 try:
                     state=PORTAL_SESSIONS.resume_agent_login(portal_id)
@@ -2134,7 +2134,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if PORTAL_SESSIONS is None:
                     self._json(503,{"error":"Aggiorna il servizio Windows per memorizzare gli accessi."}); return
                 portal_id=str(payload.get("portalId") or "").strip().lower()
-                if portal_id not in LOGIN_PORTALS:
+                if portal_id=="reviews" or portal_id not in LOGIN_PORTALS:
                     self._json(400,{"error":"Portale non supportato"}); return
                 try:
                     if route.endswith("/save"):
@@ -2244,7 +2244,20 @@ class Handler(SimpleHTTPRequestHandler):
                     )})
                     return
                 account_profile=None
-                if session_mode=="account":
+                if session_mode=="account" and agent_id=="reviews":
+                    if PORTAL_SESSIONS is None or "reviews" not in LOGIN_PORTALS:
+                        self._json(409,{"error":"Aggiorna il modulo accesso Google di Ipazia."}); return
+                    session=PORTAL_SESSIONS.statuses().get("reviews") or {}
+                    if session.get("state") in {"open","queued","awaiting_user","authenticating"}:
+                        self._json(409,{"error":"Chiudi e conserva il Chrome di Ipazia prima della scansione."}); return
+                    if not PORTAL_SESSIONS.has_saved_profile("reviews"):
+                        self._json(409,{"error":"Apri accesso Google e accedi personalmente, poi chiudi e conserva."}); return
+                    with AGENT_RUN_LOCK:
+                        busy_google=any(key[1]=="reviews" and row.get("state") in {"running","queued"} for key,row in AGENT_RUNS.items())
+                    if busy_google:
+                        self._json(409,{"error":"Ipazia sta già usando il profilo Google."}); return
+                    account_profile=str(PORTAL_SESSIONS.profile_dir("reviews"))
+                elif session_mode=="account":
                     if PORTAL_SESSIONS is None or agent_id not in LOGIN_PORTALS:
                         self._json(409,{"error":"La modalità Account è disponibile solo per Expedia, Vrbo e Holidu con profilo Chrome locale."}); return
                     session=PORTAL_SESSIONS.statuses().get(agent_id) or {}
