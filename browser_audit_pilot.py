@@ -12361,6 +12361,103 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         except Exception:
             pass
 
+        # Hotel Maps exposes separate source and sort dropdowns (unlike the
+        # usual business review panel). Anchor to the review-search field.
+        hotel_panel=False
+        source_filter="non selezionato"
+        sort_filter="predefinito"
+        async def hotel_review_controls():
+            return await page.evaluate(r"""() => {
+              const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
+              const visible=e=>e&&e.getClientRects().length&&e.getBoundingClientRect().width>0;
+              const search=[...document.querySelectorAll('input,[role="searchbox"]')].find(e=>visible(e)&&/cerca tra le recensioni|search reviews/i.test((e.placeholder||'')+' '+(e.getAttribute('aria-label')||'')));
+              if(!search)return {found:false};
+              let panel=search.parentElement;
+              while(panel&&panel!==document.body){
+                if(/più pertinenti|most relevant|più recenti|newest|tutte le recen|all reviews/i.test(panel.innerText||'')&&panel.getBoundingClientRect().width>=220)break;
+                panel=panel.parentElement;
+              }
+              if(!panel||panel===document.body)return {found:false};
+              const r=panel.getBoundingClientRect();
+              const controls=[...panel.querySelectorAll('button,[role="combobox"],select,[role="button"]')].filter(visible);
+              return {found:true,x:r.left+r.width/2,controls:controls.map(e=>clean((e.innerText||'')+' '+(e.getAttribute('aria-label')||''))).filter(Boolean).slice(0,30)};
+            }""")
+        try:
+            hotel_info=await hotel_review_controls()
+            hotel_panel=bool(hotel_info.get("found"))
+            if hotel_panel:
+                # The review source selector is a filter, not an expand-list
+                # button. Select Google only if that explicit option is offered.
+                for selector in ("button:has-text('Tutte le recensioni')","button:has-text('Tutte le recen')","[role='combobox']:has-text('Tutte le recen')",
+                                 "button:has-text('All reviews')","[role='combobox']:has-text('All reviews')"):
+                    loc=page.locator(selector).first
+                    if not await loc.is_visible(timeout=300):
+                        continue
+                    await loc.click(timeout=1400)
+                    await page.wait_for_timeout(450)
+                    for option in ("[role='option']","[role='menuitem']","[role='menuitemradio']","[role='radio']","[role='listbox'] button","[role='menu'] button"):
+                        opts=page.locator(option)
+                        for idx in range(min(await opts.count(),20)):
+                            item=opts.nth(idx)
+                            label=(await item.inner_text(timeout=500)).strip()
+                            if await item.is_visible(timeout=150) and re.fullmatch(r"(?:recensioni (?:di |su )?google|google(?: reviews)?|solo google|google only)(?:\s*\(\d+\))?",label,re.I):
+                                await item.click(timeout=1400)
+                                source_filter="Google"
+                                break
+                        if source_filter=="Google":
+                            break
+                    if source_filter!="Google":
+                        await page.keyboard.press("Escape")
+                    break
+                for selector in ("button:has-text('Più pertinenti')","[role='combobox']:has-text('Più pertinenti')","button:has-text('Most relevant')","[role='combobox']:has-text('Most relevant')"):
+                    loc=page.locator(selector).first
+                    if not await loc.is_visible(timeout=250):
+                        continue
+                    await loc.click(timeout=1400)
+                    await page.wait_for_timeout(400)
+                    for option in ("[role='option']","[role='menuitem']","[role='menuitemradio']","[role='listbox'] button","[role='menu'] button"):
+                        opts=page.locator(option)
+                        for idx in range(min(await opts.count(),20)):
+                            item=opts.nth(idx)
+                            label=(await item.inner_text(timeout=500)).strip()
+                            if await item.is_visible(timeout=150) and re.fullmatch(r"(?:più recenti|dal più recente|newest|most recent)",label,re.I):
+                                await item.click(timeout=1400)
+                                sort_filter="più recenti"
+                                break
+                        if sort_filter=="più recenti":
+                            break
+                    if sort_filter!="più recenti":
+                        await page.keyboard.press("Escape")
+                    break
+                await page.wait_for_timeout(1000)
+        except Exception as exc:
+            print("Google hotel review controls: "+type(exc).__name__,flush=True)
+
+        # Read the aggregate beside the Google review summary, as opposed
+        # to a generic star widget elsewhere on the hotel overview.
+        overview_rating=rating
+        try:
+            summary_meta=await page.evaluate(r"""() => {
+              const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
+              const headings=[...document.querySelectorAll('h1,h2,h3,h4,[role="heading"],div,span')].filter(e=>e.getClientRects().length&&e.children.length<=1&&/^(?:riepilogo delle recensioni google|google review summary)$/i.test(clean(e.innerText||e.textContent)));
+              for(const heading of headings){
+                let p=heading;
+                for(let i=0;p&&i<7;i++,p=p.parentElement){
+                  const lines=String(p.innerText||'').split(/\n+/).map(clean).filter(Boolean);
+                  if(lines.length>50)break;
+                  const countLine=lines.find(s=>/^[\d.,\s]+\s+(?:recensioni|reviews)$/i.test(s));
+                  const score=lines.find(s=>/^[1-5][.,]\d{1,2}$/.test(s));
+                  if(countLine&&score)return {rating:Number(score.replace(',','.')),count:Number(countLine.replace(/\D/g,'')),source:'Google review summary'};
+                }
+              }
+              return null;
+            }""")
+            if summary_meta and 0<summary_meta.get("rating",0)<=5 and summary_meta.get("count",0)>0:
+                rating=summary_meta["rating"]
+                review_count=summary_meta["count"]
+        except Exception:
+            pass
+
         # Locate the actual reviews feed, not the hotel overview's five-card
         # preview. Scope scroll to a visible container containing guest cards.
         async def locate_google_review_feed():
@@ -12378,12 +12475,25 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                   const old=candidates.get(p)||0;candidates.set(p,old+1);
                 }
               }
-              const ranked=[...candidates].sort((a,b)=>b[1]-a[1]||a[0].clientHeight-b[0].clientHeight);
+              // The hotel layout's real scroll pane contains the review
+              // search box AND the guest comments. Prefer that outer pane,
+              // not a nested comment element or the map viewport.
+              const search=[...document.querySelectorAll('input,[role="searchbox"]')].find(e=>e.getClientRects().length&&/cerca tra le recensioni|search reviews/i.test((e.placeholder||'')+' '+(e.getAttribute('aria-label')||'')));
+              if(search){
+                for(let p=search.parentElement;p&&p!==document.body;p=p.parentElement){
+                  const st=getComputedStyle(p),r=p.getBoundingClientRect();
+                  if(r.width>=200&&r.width<innerWidth*.85&&p.clientHeight>=200&&p.scrollHeight>p.clientHeight+10&&/(auto|scroll|overlay)/.test(st.overflowY)){
+                    const inside=cards.filter(card=>p.contains(card)).length;
+                    if(inside>0){candidates.set(p,1000+inside);break;}
+                  }
+                }
+              }
+              const ranked=[...candidates].sort((a,b)=>b[1]-a[1]||b[0].clientHeight-a[0].clientHeight);
               document.querySelectorAll('[data-velora-review-feed]').forEach(e=>e.removeAttribute('data-velora-review-feed'));
               if(!ranked.length)return {cards:cards.length,rawNodes:raw.length,found:false};
               const [feed,n]=ranked[0];feed.setAttribute('data-velora-review-feed','1');
               const r=feed.getBoundingClientRect();
-              return {found:true,cards:n,rawNodes:raw.length,top:feed.scrollTop,height:feed.clientHeight,total:feed.scrollHeight,
+              return {found:true,cards:cards.filter(c=>feed.contains(c)).length,rawNodes:raw.length,top:feed.scrollTop,height:feed.clientHeight,total:feed.scrollHeight,
                 x:Math.max(1,Math.min(innerWidth-1,r.left+r.width/2)),
                 y:Math.max(1,Math.min(innerHeight-1,r.top+r.height/2))};
             }""")
@@ -12395,7 +12505,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 "[role='tab'][aria-label*='recension' i]","[role='tab'][aria-label*='review' i]",
                 "button[jsaction*='moreReviews']","button:has-text('Leggi tutte le recensioni')",
                 "button:has-text('Visualizza tutte le recensioni')","button:has-text('Mostra tutte le recensioni')",
-                "button:has-text('Tutte le recensioni')","button:has-text('Altre recensioni')",
+                "button:has-text('Altre recensioni')",
                 "a:has-text('Tutte le recensioni')","a:has-text('Altre recensioni')",
                 "button:has-text('Read all reviews')","button:has-text('See all reviews')",
                 "button:has-text('More reviews')","a:has-text('All reviews')"
@@ -12486,7 +12596,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         full_panel_retry=False
         try:
             initial_feed=await locate_google_review_feed()
-            if initial_feed.get("cards",0)<=5:
+            if initial_feed.get("cards",0)<=5 and not hotel_panel:
                 selected=await open_google_full_reviews()
                 if selected:
                     review_open_evidence+=" · pannello completo: "+selected
@@ -12529,7 +12639,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 else:
                     stagnant=0
                     previous_card_count=len(collected_reviews)
-                if stagnant>=4 and len(collected_reviews)<=5 and not full_panel_retry:
+                if stagnant>=4 and len(collected_reviews)<=5 and not full_panel_retry and not hotel_panel:
                     full_panel_retry=True
                     selected=await open_google_full_reviews()
                     if selected:
@@ -12543,12 +12653,24 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 if feed.get("found"):
                     # Mouse wheel targets the actual feed, and incremental
                     # scrolling is bounded so intermediate virtual cards load.
-                    await page.mouse.move(feed["x"],feed["y"])
-                    await page.mouse.wheel(0,max(350,int(feed["height"]*0.85)))
-                    await page.wait_for_timeout(1200)
+                    # For hotel reviews, scroll the anchored panel directly
+                    # first; mouse wheel is the fallback if the position stays put.
+                    if hotel_panel:
+                        await page.evaluate("""() => {const e=document.querySelector('[data-velora-review-feed]');if(e)e.scrollBy(0,Math.max(400,e.clientHeight*0.9));}""")
+                        await page.wait_for_timeout(700)
+                    else:
+                        await page.mouse.move(feed["x"],feed["y"])
+                        await page.mouse.wheel(0,max(350,int(feed["height"]*0.85)))
+                        await page.wait_for_timeout(1200)
                     after=await locate_google_review_feed()
                     if after.get("found") and after.get("top")==feed.get("top"):
-                        await page.evaluate("""() => {const e=document.querySelector('[data-velora-review-feed]');if(e)e.scrollBy(0,Math.max(350,e.clientHeight*0.85));}""")
+                        await page.mouse.move(after["x"],after["y"])
+                        await page.mouse.wheel(0,max(500,int(after["height"])))
+                        await page.wait_for_timeout(1400)
+                        after=await locate_google_review_feed()
+                    if hotel_panel and after.get("found") and after.get("top",0)+after.get("height",0)>=after.get("total",0)-25:
+                        # Give the public list time to append the next batch.
+                        await page.wait_for_timeout(1800)
                     if len(scroll_diagnostics)<15:
                         scroll_diagnostics.append({"pass":scroll_passes,"before":feed.get("top"),"after":after.get("top"),"cards":after.get("cards"),"texts":len(collected_reviews)})
                     continue
@@ -12673,6 +12795,10 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             "sampleCoveragePct":round(100*review_ratio,1) if review_ratio is not None else None,
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
+            "hotelReviewPanel":hotel_panel,
+            "reviewSourceFilter":source_filter,
+            "reviewSort":sort_filter,
+            "overviewRating":overview_rating,
             "scrollDiagnostics":scroll_diagnostics,
             "extractionDiagnostics":extraction_diagnostics,
             "diagnosticScreenshot":screenshot_path,
@@ -12684,6 +12810,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 f"campione testuale analizzato {len(reviews)}. "
                 f"Copertura: {round(100*review_ratio,1) if review_ratio is not None else 'non calcolabile'}%; "
                 f"qualità campione: {sample_quality}; scorrimenti: {scroll_passes}. "
+                f"Layout hotel: {hotel_panel}; filtro fonte: {source_filter}; ordine: {sort_filter}. "
                 f"Elementi DOM: {final_extract.get('rawNodes','n.d.')}; schede candidate: {final_extract.get('uniqueCards','n.d.')}; testi leggibili finali: {len(final_extract.get('rows') or [])}; senza testo: {final_extract.get('ratingOnly','n.d.')}. "
                 f"Pannello: {review_open_evidence or 'non confermato'}. "
                 + ("Screenshot diagnostico locale: "+screenshot_path+". " if screenshot_path else "")
