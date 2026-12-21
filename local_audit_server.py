@@ -2252,10 +2252,6 @@ class Handler(SimpleHTTPRequestHandler):
                         self._json(409,{"error":"Chiudi e conserva il Chrome di Ipazia prima della scansione."}); return
                     if not PORTAL_SESSIONS.has_saved_profile("reviews"):
                         self._json(409,{"error":"Apri accesso Google e accedi personalmente, poi chiudi e conserva."}); return
-                    with AGENT_RUN_LOCK:
-                        busy_google=any(key[1]=="reviews" and row.get("state") in {"running","queued"} for key,row in AGENT_RUNS.items())
-                    if busy_google:
-                        self._json(409,{"error":"Ipazia sta già usando il profilo Google."}); return
                     account_profile=str(PORTAL_SESSIONS.profile_dir("reviews"))
                 elif session_mode=="account":
                     if PORTAL_SESSIONS is None or agent_id not in LOGIN_PORTALS:
@@ -2410,6 +2406,8 @@ class Handler(SimpleHTTPRequestHandler):
                             +str(exc)[:150]
                         )}); return
                 with AGENT_RUN_LOCK:
+                    if agent_id=="reviews" and account_profile and any(key[1]=="reviews" and row.get("state") in {"running","queued"} for key,row in AGENT_RUNS.items()):
+                        self._json(409,{"error":"Ipazia sta già usando il profilo Google."}); return
                     current=AGENT_RUNS.get((property_id,agent_id),{})
                     if current.get("state") in {"running","queued"}:
                         self._json(409,{"error":"Questo agente è già in esecuzione"}); return
