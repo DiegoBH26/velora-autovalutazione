@@ -11758,6 +11758,10 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
             words[base]=words.get(base,0)+1
 
         fragments=_review_fragments(text) or [text]
+        # Booking supplies explicit positive/negative fields; use their polarity
+        # only for matched contexts, not for the entire review.
+        explicit_pos=_review_norm(str(review.get("positive") or ""))
+        explicit_neg=_review_norm(str(review.get("negative") or ""))
         for theme,keywords in REVIEW_THEME_RULES.items():
             matched_contexts=[]
             for fragment in fragments:
@@ -11770,7 +11774,11 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
             # Un tema conta al massimo una volta per recensione. Sentiment ed esempio
             # vengono calcolati sul contesto vicino alla parola-tema, non sull'intera
             # recensione. Se nello stesso tema compare una critica esplicita, prevale.
-            sentiments=[_local_review_sentiment(context,star) for context in matched_contexts]
+            sentiments=[
+                "negative" if explicit_neg and _review_norm(context) in explicit_neg else
+                "positive" if explicit_pos and _review_norm(context) in explicit_pos else
+                _local_review_sentiment(context,star) for context in matched_contexts
+            ]
             if "negative" in sentiments:
                 sentiment="negative"
                 chosen=matched_contexts[sentiments.index("negative")]
@@ -11785,12 +11793,12 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
             stat[sentiment]+=1
             phrase=_signal_phrase(chosen,keywords,sentiment)
             if sentiment=="positive":
-                if len(stat["examplesPositive"])<4:
+                if len(stat["examplesPositive"])<8:
                     stat["examplesPositive"].append(_review_snippet(chosen))
                 if phrase and phrase not in stat["phrasesPositive"] and len(stat["phrasesPositive"])<6:
                     stat["phrasesPositive"].append(phrase)
             elif sentiment=="negative":
-                if len(stat["examplesNegative"])<4:
+                if len(stat["examplesNegative"])<8:
                     stat["examplesNegative"].append(_review_snippet(chosen))
                 if phrase and phrase not in stat["phrasesNegative"] and len(stat["phrasesNegative"])<6:
                     stat["phrasesNegative"].append(phrase)
@@ -11810,7 +11818,7 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
                 "count":pos,
                 "weight":"alta" if pos>=4 else "media",
                 "phrases":stat["phrasesPositive"][:4],
-                "examples":stat["examplesPositive"][:3],
+                "examples":stat["examplesPositive"][:6],
             }
             strengths.append(item)
             recurring_themes.append({**item,"sentiment":"positivo"})
@@ -11827,7 +11835,7 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
                 "count":neg,
                 "weight":"alta" if neg>=3 else "media",
                 "phrases":stat["phrasesNegative"][:4],
-                "examples":stat["examplesNegative"][:3],
+                "examples":stat["examplesNegative"][:6],
                 "action":REVIEW_ACTIONS.get(theme,"Verificare il tema nel dettaglio e definire un intervento misurabile."),
             }
             weaknesses.append(item)
@@ -11863,6 +11871,129 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
         "recurringThemes":recurring_themes[:14],
         "keywords":[{"word":word,"count":count} for word,count in keywords],
     }
+
+async def booking_reputation_observation(context, profile: dict, data: dict, robots: dict) -> dict:
+    """Minerva: one bounded public review pass, after commercial evidence is saved."""
+    url=str(profile.get("url") or "")
+    base={"source":"Booking.com","url":url,"rating":profile.get("rating"),
+          "ratingScale":profile.get("ratingScale"),"reviewCount":profile.get("reviewCount")}
+    if profile.get("status")!="sampled" or not _plausible_ota_listing_url("booking",url):
+        return {**base,"status":"identity_unverified","sampleSize":0}
+    if await asyncio.to_thread(allowed_by_robots,url,robots) is False:
+        return {**base,"status":"robots_denied","sampleSize":0}
+    page=None
+    samples={}
+    try:
+        page=await context.new_page()
+        response=await page.goto(url,wait_until="domcontentloaded",timeout=18000)
+        if response and response.status>=400:
+            return {**base,"status":"access_unavailable","sampleSize":0}
+        await page.wait_for_timeout(1200)
+        if not _plausible_ota_listing_url("booking",page.url):
+            return {**base,"status":"identity_unverified","sampleSize":0}
+        heading=""
+        for selector in ("[data-testid='title']","#hp_hotel_name","h1","h2"):
+            try:
+                heading=(await page.locator(selector).first.inner_text(timeout=500)).strip()
+                if specialist_booking_name_matches(str(data.get("name") or ""),heading,str(data.get("city") or "")):
+                    break
+            except Exception:
+                continue
+        if not specialist_booking_name_matches(str(data.get("name") or ""),heading,str(data.get("city") or "")):
+            return {**base,"status":"identity_unverified","sampleSize":0}
+        for selector in ("#onetrust-accept-btn-handler","button:has-text('Accetta tutti')","button:has-text('Accept all')"):
+            try:
+                loc=page.locator(selector).first
+                if await loc.is_visible(timeout=200):
+                    await loc.click(timeout=1000)
+                    break
+            except Exception:
+                pass
+        cards="[data-testid='review-card'],[data-testid='review-card-container'],[data-review-id],.review_list_new_item_block"
+        for selector in ("[data-testid='review-score-component']","[data-testid='review-score-right-component']",
+                         "button:has-text('Leggi tutte le recensioni')","button:has-text('Read all reviews')",
+                         "a[href='#tab-reviews']","button:has-text('Mostra tutte le recensioni')",
+                         "button:has-text('See all reviews')"):
+            try:
+                loc=page.locator(selector).first
+                if await loc.is_visible(timeout=250):
+                    await loc.click(timeout=2000)
+                    await page.wait_for_timeout(900)
+                    if await page.locator(cards).count():
+                        break
+            except Exception:
+                continue
+        # The review pane may paginate or virtualize cards. Keep each unique text,
+        # not just the final DOM; never use the surrounding hotel marketing copy.
+        stagnant=0
+        for _ in range(14):
+            if not _plausible_ota_listing_url("booking",page.url):
+                break
+            rows=await page.evaluate(r"""() => {
+              const clean=v=>String(v||'').replace(/\s+/g,' ').trim();
+              const cards=[...document.querySelectorAll("[data-testid='review-card'],[data-testid='review-card-container'],[data-review-id],.review_list_new_item_block")];
+              return cards.filter(c=>c.getClientRects().length).map(c=>{
+                const read=s=>clean(c.querySelector(s)?.innerText);
+                const positive=read("[data-testid='review-positive-text'],.c-review__row--positive .c-review__body");
+                const negative=read("[data-testid='review-negative-text'],.c-review__row--negative .c-review__body");
+                const fallback=read("[data-testid='review-text'],[data-testid='review-comment']");
+                const title=read("[data-testid='review-title'],.c-review-block__title");
+                const score=read("[data-testid='review-score'],[data-testid='review-score-component'],.bui-review-score__badge");
+                const m=score.match(/\d{1,2}(?:[.,]\d+)?/);
+                const n=m?Number(m[0].replace(',','.')):null;
+                const body=[positive,negative].filter(Boolean).join(' — ')||fallback;
+                return {id:c.getAttribute('data-review-id')||'',positive,negative,
+                  text:body||title,stars:n!==null&&n>0&&n<=10?n/2:null};
+              }).filter(r=>r.text&&r.text.length>=8).slice(0,100);
+            }""")
+            before=len(samples)
+            for row in rows:
+                key=re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
+                if key and key not in samples:
+                    samples[key]=row
+                if len(samples)>=100:
+                    break
+            if len(samples)>=100:
+                break
+            stagnant=stagnant+1 if len(samples)==before else 0
+            if stagnant>=3:
+                break
+            moved=False
+            for selector in ("button[aria-label*='Next page' i]","button[aria-label*='Pagina successiva' i]",
+                             "button[data-testid='pagination-next']","button[aria-label*='Next' i][data-testid*='pagination']",
+                             "button:has-text('Pagina successiva')"):
+                try:
+                    loc=page.locator(selector).first
+                    if await loc.is_visible(timeout=200) and await loc.is_enabled(timeout=200):
+                        await loc.click(timeout=1300)
+                        moved=True
+                        break
+                except Exception:
+                    pass
+            if not moved:
+                await page.evaluate(r"""() => {
+                  const nodes=[...document.querySelectorAll("[data-testid='review-card'],[data-testid='review-card-container'],[data-review-id],.review_list_new_item_block")];
+                  const last=nodes[nodes.length-1]; if(!last)return;
+                  last.scrollIntoView({block:'end'});
+                  for(let p=last.parentElement;p&&p!==document.body;p=p.parentElement){
+                    if(/auto|scroll/.test(getComputedStyle(p).overflowY)&&p.scrollHeight>p.clientHeight+30){p.scrollTop=p.scrollHeight;break;}
+                  }
+                }""")
+            await page.wait_for_timeout(800)
+    except Exception as exc:
+        base["evidence"]="Lettura recensioni Booking limitata: "+type(exc).__name__
+    finally:
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
+    analysis=analyze_review_sample(list(samples.values()))
+    size=analysis["sampleSize"]
+    return {**base,**analysis,"status":"sampled" if size else "listing_found_no_reviews",
+            "sampleQuality":"sampled" if size>=50 else "limited" if size else "no_text",
+            "sampleCoveragePct":round(100*size/base["reviewCount"],1) if isinstance(base.get("reviewCount"),(int,float)) and base["reviewCount"]>0 else None}
+
 
 async def google_reputation_observation(context, data: dict) -> dict:
     """Campione pubblico Google Maps: rating, volume, recensioni, temi ed esempi."""
@@ -12108,61 +12239,9 @@ async def google_reputation_observation(context, data: dict) -> dict:
         except Exception:
             pass
 
-        card_selector="div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role=\"article\"]"
-        # Carica un campione più ampio, solo nel pannello pubblico recensioni.
-        # Fermati se quattro scorrimenti consecutivi non restituiscono nuove card.
-        stagnant=0
-        previous_card_count=0
-        scroll_passes=0
-        for _ in range(22):
+        async def read_visible_google_reviews():
             try:
-                cards=page.locator(card_selector)
-                count=await cards.count()
-                if count<=previous_card_count:
-                    stagnant+=1
-                else:
-                    stagnant=0
-                    previous_card_count=count
-                if stagnant>=4 or count>=100:
-                    break
-                scroll_passes+=1
-                if count:
-                    last=cards.nth(count-1)
-                    await last.scroll_into_view_if_needed(timeout=1300)
-                    try:
-                        await page.evaluate(r"""(el) => {
-                          let p=el;
-                          while (p && p!==document.body) {
-                            const st=getComputedStyle(p);
-                            if (/(auto|scroll)/.test(st.overflowY) && p.scrollHeight>p.clientHeight+50) {
-                              p.scrollTop=p.scrollHeight;
-                              break;
-                            }
-                            p=p.parentElement;
-                          }
-                        }""",await last.element_handle())
-                    except Exception:
-                        pass
-                await page.wait_for_timeout(650)
-            except Exception:
-                break
-
-        # Espandi il testo delle recensioni visibili.
-        try:
-            more=page.locator("button:has-text('Altro'), button:has-text('More')")
-            for idx in range(min(await more.count(),35)):
-                item=more.nth(idx)
-                try:
-                    if await item.is_visible(timeout=120):
-                        await item.click(timeout=600)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-        reviews=[]
-        try:
-            reviews=await page.evaluate(r"""() => {
+                return await page.evaluate(r"""() => {
               const clean=(v)=>String(v||'').replace(/\s+/g,' ').trim();
               let cards=Array.from(document.querySelectorAll('div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role="article"]'));
               if (!cards.length) {
@@ -12219,12 +12298,77 @@ async def google_reputation_observation(context, data: dict) -> dict:
                   date:clean(dateNode?.textContent).slice(0,100),
                   hasResponse
                 });
-                if (out.length>=90) break;
+                if (out.length>=100) break;
               }
               return out;
             }""")
+            except Exception:
+                return []
+
+        collected_reviews={}
+        card_selector="div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role=\"article\"]"
+        # Carica un campione più ampio, solo nel pannello pubblico recensioni.
+        # Fermati se quattro scorrimenti consecutivi non restituiscono nuove card.
+        stagnant=0
+        previous_card_count=0
+        scroll_passes=0
+        for _ in range(32):
+            try:
+                for row in await read_visible_google_reviews():
+                    key=re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
+                    if key:
+                        collected_reviews[key]=row
+                if len(collected_reviews)>=100:
+                    break
+                cards=page.locator(card_selector)
+                count=await cards.count()
+                if len(collected_reviews)<=previous_card_count:
+                    stagnant+=1
+                else:
+                    stagnant=0
+                    previous_card_count=len(collected_reviews)
+                if stagnant>=4 or count>=100:
+                    break
+                scroll_passes+=1
+                if count:
+                    last=cards.nth(count-1)
+                    await last.scroll_into_view_if_needed(timeout=1300)
+                    try:
+                        await page.evaluate(r"""(el) => {
+                          let p=el;
+                          while (p && p!==document.body) {
+                            const st=getComputedStyle(p);
+                            if (/(auto|scroll)/.test(st.overflowY) && p.scrollHeight>p.clientHeight+50) {
+                              p.scrollTop=p.scrollHeight;
+                              break;
+                            }
+                            p=p.parentElement;
+                          }
+                        }""",await last.element_handle())
+                    except Exception:
+                        pass
+                await page.wait_for_timeout(650)
+            except Exception:
+                break
+
+        # Espandi il testo delle recensioni visibili.
+        try:
+            more=page.locator("button:has-text('Altro'), button:has-text('More')")
+            for idx in range(min(await more.count(),35)):
+                item=more.nth(idx)
+                try:
+                    if await item.is_visible(timeout=120):
+                        await item.click(timeout=600)
+                except Exception:
+                    pass
         except Exception:
-            reviews=[]
+            pass
+
+        for row in await read_visible_google_reviews():
+            key=re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
+            if key:
+                collected_reviews[key]=row
+        reviews=list(collected_reviews.values())[:100]
 
         # Un campione non rappresentativo non significa assenza di punti di
         # forza: conserva i positivi isolati e segnala la copertura reale.
@@ -12233,7 +12377,7 @@ async def google_reputation_observation(context, data: dict) -> dict:
         review_ratio=(sample_count/review_count) if review_count else None
         sample_quality=(
             "no_text" if not sample_count else
-            "limited" if sample_count<6 or (review_ratio is not None and review_ratio<0.15) else
+            "limited" if sample_count<50 and (review_ratio is None or review_ratio<0.8) else
             "sampled"
         )
         print(
@@ -14989,6 +15133,15 @@ async def run(args: argparse.Namespace) -> dict:
                 "observations":len(result.get("observations") or []),
             })
             write_result(output,result)
+            if specialist_id=="booking":
+                profile=(result.get("otaProfiles") or {}).get("booking") or {}
+                try:
+                    result["bookingReputation"]=await asyncio.wait_for(
+                        booking_reputation_observation(context,profile,data,robots),timeout=100)
+                except Exception as exc:
+                    result["bookingReputation"]={"source":"Booking.com","status":"unavailable","sampleSize":0,
+                        "evidence":"Lettura recensioni separata dalle tariffe: "+type(exc).__name__}
+                write_result(output,result)
         finally:
             try:
                 await context.close()
