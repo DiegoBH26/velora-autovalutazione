@@ -5360,7 +5360,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
     from:string;to:string;type:string;createdAt:string;
     details?:{message?:string;recipient?:string;strategy?:string;decision?:string;observedPriceCount?:number;propertyName?:string;sourceRun?:string;windows?:Array<{
       requestedCheckin?:string;requestedCheckout?:string;checkin?:string;checkout?:string;status?:string
-    }>;date?:string;status?:string;roomCount?:number;priceCount?:number;technicalReason?:string;ota?:string}
+    }>;date?:string;status?:string;roomCount?:number;priceCount?:number;technicalReason?:string;ota?:string;rating?:number;ratingScale?:number;reviewCount?:number;sampleSize?:number;strengthCount?:number;weaknessCount?:number}
   }>>([]);
   const [frontendComparisons,setFrontendComparisons]=useState<Array<{
     leftAgent:string;rightAgent:string;photoCountLeft:number;photoCountRight:number;
@@ -7200,6 +7200,33 @@ export default function App({ consultantName = "" }: { consultantName?: string }
       setAgentChatLoading(false);
     }
   }
+
+  // While the chat is open, display the actual newest mailbox events,
+  // including the Minerva -> Ipazia handoff written at completion.
+  useEffect(()=>{
+    if(!agentChatOpen)return;
+    const propertyId=activeAuditData.id;
+    let cancelled=false;
+    let inFlight=false;
+    setAgentChatEvents([]);
+    const sync=async()=>{
+      if(inFlight||cancelled)return;
+      inFlight=true;
+      try{
+        const response=await fetch(localAgentUrl("/api/agents/chat?propertyId="+encodeURIComponent(propertyId)),{mode:"cors",cache:"no-store"});
+        if(!response.ok)return;
+        const data=await response.json() as {propertyId?:string;events?:typeof agentChatEvents};
+        if(!cancelled&&data.propertyId===propertyId){
+          setAgentChatEvents(data.events||[]);
+          setAgentChatError("");
+        }
+      }catch{ /* manual refresh remains available; no fabricated events */ }
+      finally{inFlight=false;}
+    };
+    void sync();
+    const timer=window.setInterval(()=>void sync(),2500);
+    return ()=>{cancelled=true;window.clearInterval(timer);};
+  },[agentChatOpen,activeAuditData.id]);
 
   async function validateSpecialistNetwork() {
     setSpecialistCheckRunning(true);
@@ -12111,7 +12138,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <p className="text-xs font-black text-[#23124A]">Giove · Chat interna degli agenti</p>
-                        <p className="text-[11px] text-[#64748B]">Eventi reali della mailbox locale, in sola lettura. Le informazioni condivise non sostituiscono la verifica sulle OTA.</p>
+                        <p className="text-[11px] text-[#64748B]">Eventi reali della mailbox locale, in sola lettura. Aggiornamento automatico · messaggi più recenti in alto. Le informazioni condivise non sostituiscono la verifica sulle OTA.</p>
                       </div>
                       <button type="button" onClick={()=>void loadAgentChat()} disabled={agentChatLoading} className="rounded-lg border border-[#E5DDF1] px-3 py-2 text-xs font-bold disabled:opacity-50">
                         {agentChatLoading?"Caricamento…":"Aggiorna chat"}
@@ -12120,9 +12147,9 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                     {agentChatError && <p role="alert" className="mt-3 rounded-md bg-red-50 p-2 text-xs text-red-800">{agentChatError}</p>}
                     {!agentChatLoading && !agentChatError && agentChatEvents.length===0 && <p className="mt-3 text-xs text-[#64748B]">Nessun messaggio registrato per questa struttura. La mailbox si popola durante le scansioni con l'agente locale aggiornato.</p>}
                     <div className="mt-3 max-h-[420px] space-y-2 overflow-y-auto">
-                      {agentChatEvents.map((event,index)=><div data-velora-chat-event key={event.createdAt+"-"+index} className="rounded-lg border border-[#EEE8F4] bg-[#FBFAFE] p-3">
+                      {[...agentChatEvents].reverse().map((event,index)=><div data-velora-chat-event key={event.createdAt+"-"+index} className="rounded-lg border border-[#EEE8F4] bg-[#FBFAFE] p-3">
                         <div className="flex flex-wrap justify-between gap-2 text-[11px]">
-                          <span className="font-black text-[#23124A]">{veloraAgentName(event.from)} → {event.to==="ota_specialists"?"Rete specialisti":event.to==="booking"?"Minerva (Booking)":event.to==="official_site"?"Leonardo":event.to==="agoda"?"Galileo":event.to==="giove"?"Giove":event.to}</span>
+                          <span className="font-black text-[#23124A]">{veloraAgentName(event.from)} → {event.to==="ota_specialists"?"Rete specialisti":event.to==="booking"?"Minerva (Booking)":event.to==="official_site"?"Leonardo":event.to==="agoda"?"Galileo":event.to==="giove"?"Giove":event.to==="reviews"?"Ipazia (Recensioni)":event.to}</span>
                           <span className="text-[#64748B]">{event.createdAt?new Date(event.createdAt).toLocaleString("it-IT"):""}</span>
                         </div>
                         <p className="mt-1 text-xs font-semibold text-[#374151]">{({
@@ -12140,6 +12167,14 @@ export default function App({ consultantName = "" }: { consultantName?: string }
                           review_decision:"Giove · Controllo e limiti operativi"
                         } as Record<string,string>)[event.type]||event.type}</p>
                         {event.details?.message && <p className="mt-1 text-xs leading-relaxed text-[#374151]">{event.details.message}</p>}
+                        {typeof event.details?.sampleSize==="number"&&<p className="mt-1 text-[11px] font-bold text-[#50627F]">
+                          {event.details.rating!=null?"Rating: "+event.details.rating+"/"+(event.details.ratingScale||10)+" · ":""}
+                          {event.details.reviewCount!=null?"Recensioni pubblicate: "+event.details.reviewCount+" · ":""}
+                          Testi analizzati: {event.details.sampleSize}
+                          {event.details.strengthCount!=null?" · Forze: "+event.details.strengthCount:""}
+                          {event.details.weaknessCount!=null?" · Criticità: "+event.details.weaknessCount:""}
+                        </p>}
+                        {event.type.startsWith("reputation_")&&event.details?.sourceRun&&<p className="mt-1 text-[10px] text-[#64748B]">Esecuzione Minerva: {new Date(event.details.sourceRun).toLocaleString("it-IT")}</p>}
                         {event.details?.windows?.map((stay,i)=><p key={i} className="mt-1 text-[11px] text-[#50627F]">
                           {stay.requestedCheckin && stay.requestedCheckout ? stay.requestedCheckin+" → "+stay.requestedCheckout+" · " : ""}Date di ricerca: {stay.checkin} → {stay.checkout} · {stay.adults||2} ospiti
                         </p>)}
