@@ -118,12 +118,29 @@ class IpaziaHotelPaginationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_pagination_does_not_reset_source_or_sort_and_checks_new_texts(self):
         function=ast.get_source_segment(SOURCE,GOOGLE)
-        block=function.split("selected=await advance_google_review_page()",1)[1].split("if (stagnant>=4",1)[0]
+        block=function.split("selected=await advance_google_review_page()",1)[1].split("if stagnant>=7",1)[0]
         self.assertNotIn("await configure_hotel_review_panel()",block)
         self.assertIn("before_keys=set(collected_reviews)",block)
         self.assertIn("await read_visible_google_reviews()",block)
         self.assertIn("pagination_no_progress>=2",block)
         self.assertIn("ipazia_dopo_vedi_altre.png",block)
+
+    def test_operator_target_is_half_rounded_up_without_fixed_100_cap(self):
+        helper=next(n for n in ast.walk(GOOGLE) if isinstance(n,ast.FunctionDef)
+                    and n.name=="google_review_target")
+        scope={}
+        exec(compile(ast.Module(body=[helper],type_ignores=[]),"sample-target","exec"),scope)
+        target=scope["google_review_target"]
+        self.assertEqual(target(253),127)
+        self.assertEqual(target(387),194)
+        self.assertEqual(target(1),1)
+        self.assertEqual(target(None),50)
+        function=ast.get_source_segment(SOURCE,GOOGLE)
+        self.assertIn("await page.mouse.wheel",function)
+        self.assertIn("[:target]",function)
+        self.assertIn('"sampleTargetReached":target_reached',function)
+        self.assertIn('"workflowSteps":workflow_steps',function)
+        self.assertNotIn("len(collected_reviews)>=100",function)
 
     def test_explicit_bottom_pagination_and_source_separation(self):
         function=ast.get_source_segment(SOURCE,GOOGLE)
