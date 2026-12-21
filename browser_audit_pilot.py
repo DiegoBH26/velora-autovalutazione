@@ -11881,10 +11881,21 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
 async def booking_reputation_observation(context, profile: dict, data: dict, robots: dict) -> dict:
     """Minerva: one bounded public review pass, after commercial evidence is saved."""
     url=str(profile.get("url") or "")
+    # Strip date/search/session parameters: review navigation starts on the
+    # property listing, not on the dated price search.
+    if _plausible_ota_listing_url("booking",url):
+        url=urlunparse(urlparse(url)._replace(query="",fragment=""))
     base={"source":"Booking.com","url":url,"rating":profile.get("rating"),
           "ratingScale":profile.get("ratingScale"),"reviewCount":profile.get("reviewCount")}
-    if profile.get("status") not in {"sampled","verified_listing"} or not _plausible_ota_listing_url("booking",url):
-        return {**base,"status":"identity_unverified","sampleSize":0}
+    if not _plausible_ota_listing_url("booking",url):
+        return {**base,"status":"listing_not_identified","sampleSize":0,
+                "evidence":"Nessun URL scheda Booking valido; impossibile aprire le recensioni."}
+    # A discovered candidate is not yet a verified listing. It may be
+    # opened for identity checking, but cannot contribute any review data
+    # until the live property's distinctive name has been matched.
+    if profile.get("status") not in {"sampled","verified_listing","candidate_for_identity_check"}:
+        return {**base,"status":"identity_unverified","sampleSize":0,
+                "evidence":"Sorgente Booking non ammessa alla verifica."}
     if await asyncio.to_thread(allowed_by_robots,url,robots) is False:
         return {**base,"status":"robots_denied","sampleSize":0}
     page=None
@@ -11893,20 +11904,38 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
         page=await context.new_page()
         response=await page.goto(url,wait_until="domcontentloaded",timeout=18000)
         if response and response.status>=400:
-            return {**base,"status":"access_unavailable","sampleSize":0}
-        await page.wait_for_timeout(1200)
+            return {**base,"status":"access_unavailable","sampleSize":0,
+                    "evidence":"HTTP "+str(response.status)}
+        await dismiss_cookie(page)
+        await page.wait_for_timeout(1700)
         if not _plausible_ota_listing_url("booking",page.url):
-            return {**base,"status":"identity_unverified","sampleSize":0}
-        heading=""
-        for selector in ("[data-testid='title']","#hp_hotel_name","h1","h2"):
+            return {**base,"status":"identity_unverified","sampleSize":0,
+                    "evidence":"Il browser non è rimasto sulla scheda hotel Booking."}
+        expected=str(data.get("name") or "")
+        city=str(data.get("city") or "")
+        # Use the same property title selectors as Minerva's established
+        # identity verifier, including property-title and pp-header__title.
+        heading_candidates=[]
+        for selector in ("[data-testid='property-title']","[data-testid='title']",".pp-header__title","#hp_hotel_name","h1","h2"):
             try:
-                heading=(await page.locator(selector).first.inner_text(timeout=500)).strip()
-                if specialist_booking_name_matches(str(data.get("name") or ""),heading,str(data.get("city") or "")):
-                    break
+                loc=page.locator(selector)
+                for idx in range(min(await loc.count(),5)):
+                    value=(await loc.nth(idx).inner_text(timeout=700)).strip()
+                    if value and value not in heading_candidates:
+                        heading_candidates.append(value)
             except Exception:
                 continue
-        if not specialist_booking_name_matches(str(data.get("name") or ""),heading,str(data.get("city") or "")):
-            return {**base,"status":"identity_unverified","sampleSize":0}
+        try:
+            meta=await page.evaluate("""() => [document.querySelector('meta[property="og:title"]')?.content||'',...Array.from(document.querySelectorAll('script[type="application/ld+json"]')).flatMap(s=>{try{const x=JSON.parse(s.textContent);return (Array.isArray(x)?x:[x]).flatMap(n=>n?.['@graph']||[n]).filter(n=>/hotel|lodgingbusiness|accommodation|bedandbreakfast|resort|vacationrental/i.test(String(n?.['@type']||''))).map(n=>n.name||'')}catch{return []}})]""")
+            heading_candidates.extend(str(x) for x in meta if x)
+        except Exception:
+            pass
+        heading=next((x for x in heading_candidates if specialist_booking_name_matches(expected,x,city)),"")
+        if not heading:
+            return {**base,"rating":None,"reviewCount":None,"status":"identity_unverified","sampleSize":0,
+                    "evidence":"Nome atteso: "+expected[:100]+"; titoli osservati: "+" | ".join(heading_candidates[:5])[:220]}
+        base["identityHeading"]=heading[:200]
+        base["url"]=urlunparse(urlparse(page.url)._replace(query="",fragment=""))
         for selector in ("#onetrust-accept-btn-handler","button:has-text('Accetta tutti')","button:has-text('Accept all')"):
             try:
                 loc=page.locator(selector).first
@@ -11949,19 +11978,39 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
         except Exception:
             pass
         cards="[data-testid='review-card'],[data-testid='review-card-container'],[data-review-id],.review_list_new_item_block"
-        for selector in ("[data-testid='review-score-component']","[data-testid='review-score-right-component']",
+        opened=False
+        for selector in ("[data-testid='reviews-tab-trigger']","[data-testid='review-score-component']","[data-testid='review-score-right-component']",
                          "button:has-text('Leggi tutte le recensioni')","button:has-text('Read all reviews')",
-                         "a[href='#tab-reviews']","button:has-text('Mostra tutte le recensioni')",
-                         "button:has-text('See all reviews')"):
+                         "button:has-text('Leggi le recensioni')","button:has-text('Vedi tutte le recensioni')",
+                         "a[href='#tab-reviews']","a[href='#guest-reviews']","button:has-text('Mostra tutte le recensioni')",
+                         "button:has-text('See all reviews')","[role='tab']:has-text('Recensioni')",
+                         "button[data-testid*='review'][data-testid*='open']","a:has-text('Leggi tutte le recensioni')"):
             try:
                 loc=page.locator(selector).first
                 if await loc.is_visible(timeout=250):
                     await loc.click(timeout=2000)
                     await page.wait_for_timeout(900)
                     if await page.locator(cards).count():
-                        break
+                        opened=True
+                        # A preview can contain only three cards. Keep looking
+                        # for an explicit full-list control below.
+                        if await page.locator(cards).count()>3:
+                            break
             except Exception:
                 continue
+        for selector in ("button:has-text('Leggi tutte le recensioni')","button:has-text('Vedi tutte le recensioni')",
+                         "button:has-text('Mostra tutte le recensioni')","button:has-text('Read all reviews')",
+                         "button:has-text('See all reviews')"):
+            try:
+                loc=page.locator(selector).first
+                if await loc.is_visible(timeout=300):
+                    await loc.click(timeout=1800)
+                    await page.wait_for_timeout(1200)
+                    opened=bool(await page.locator(cards).count()) or opened
+                    break
+            except Exception:
+                pass
+        base["panelOpened"]=opened
         # The review pane may paginate or virtualize cards. Keep each unique text,
         # not just the final DOM; never use the surrounding hotel marketing copy.
         stagnant=0
@@ -12029,6 +12078,8 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
                 pass
     analysis=analyze_review_sample(list(samples.values()))
     size=analysis["sampleSize"]
+    if not size and not base.get("evidence"):
+        base["evidence"]="Scheda verificata, ma pannello o testi non acquisiti; nessuna conclusione reputazionale."
     return {**base,**analysis,"status":"sampled" if size else "listing_found_no_reviews",
             "sampleQuality":"sampled" if size>=50 else "limited" if size else "no_text",
             "sampleCoveragePct":round(100*size/base["reviewCount"],1) if isinstance(base.get("reviewCount"),(int,float)) and base["reviewCount"]>0 else None}
@@ -15185,20 +15236,29 @@ async def run(args: argparse.Namespace) -> dict:
             write_result(output,result)
             if specialist_id=="booking":
                 profile=(result.get("otaProfiles") or {}).get("booking") or {}
-                if not profile.get("url"):
+                if not _plausible_ota_listing_url("booking",str(profile.get("url") or "")):
                     discovery=(result.get("discoveredSources") or {}).get("booking") or {}
-                    verified_url=str(discovery.get("url") or "") if discovery.get("identityVerified") is True else ""
-                    if not verified_url:
-                        verified_url=next((str(row.get("finalUrl") or row.get("sourceUrl") or "")
-                            for row in result.get("observations") or [] if row.get("otaId")=="booking"
-                            and row.get("sourceIdentityVerified") is True and not row.get("identityQuarantined")
-                            and _plausible_ota_listing_url("booking",str(row.get("finalUrl") or row.get("sourceUrl") or ""))),"")
-                    if verified_url:
-                        profile={"status":"verified_listing","url":verified_url}
+                    # Price search often ends on searchresults, whereas the
+                    # actual hotel URL survives in sources/booking_reference.
+                    # Candidate selection is not identity confirmation.
+                    candidates=[
+                        discovery.get("url"),
+                        (sources.get("booking") or {}).get("url"),
+                        booking_reference_source,
+                        discovery.get("candidateUrl"),
+                    ]
+                    for row in result.get("observations") or []:
+                        if row.get("otaId")=="booking" and not row.get("identityQuarantined") and not row.get("identityUnverified"):
+                            candidates.extend([row.get("finalUrl"),row.get("sourceUrl")])
+                    candidate=next((str(x) for x in candidates if _plausible_ota_listing_url("booking",str(x or ""))),"")
+                    if candidate:
+                        profile={"status":"candidate_for_identity_check","url":candidate}
+                print("Minerva recensioni: URL scheda "+str(profile.get("url") or "non identificato").split("?")[0][:220],flush=True)
                 try:
                     result["bookingReputation"]=await asyncio.wait_for(
                         booking_reputation_observation(context,profile,data,robots),timeout=100)
                     review=result["bookingReputation"]
+                    print("Minerva recensioni: "+str(review.get("status"))+" · testi "+str(review.get("sampleSize",0))+" · "+str(review.get("evidence") or "")[:250],flush=True)
                     rating,scale=review.get("rating"),review.get("ratingScale")
                     if review.get("identityVerified") is True and isinstance(rating,(int,float)) and scale==10 and 0<rating<=10:
                         result.setdefault("otaProfiles",{})["booking"]={
