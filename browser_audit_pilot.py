@@ -11883,7 +11883,7 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
     url=str(profile.get("url") or "")
     base={"source":"Booking.com","url":url,"rating":profile.get("rating"),
           "ratingScale":profile.get("ratingScale"),"reviewCount":profile.get("reviewCount")}
-    if profile.get("status")!="sampled" or not _plausible_ota_listing_url("booking",url):
+    if profile.get("status") not in {"sampled","verified_listing"} or not _plausible_ota_listing_url("booking",url):
         return {**base,"status":"identity_unverified","sampleSize":0}
     if await asyncio.to_thread(allowed_by_robots,url,robots) is False:
         return {**base,"status":"robots_denied","sampleSize":0}
@@ -11915,6 +11915,39 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
                     break
             except Exception:
                 pass
+        base["identityVerified"]=True
+        # Rating can be absent from the dated pricing path; read it independently
+        # on this same verified property listing, never from an individual card.
+        try:
+            aggregate=await page.evaluate(r"""() => {
+              for(const script of document.querySelectorAll('script[type="application/ld+json"]')){
+                try{
+                  const raw=JSON.parse(script.textContent||'null');
+                  const nodes=(Array.isArray(raw)?raw:[raw]).flatMap(n=>Array.isArray(n?.['@graph'])?n['@graph']:[n]);
+                  for(const node of nodes){
+                    if(!/hotel|lodgingbusiness|accommodation|bedandbreakfast|resort|vacationrental/i.test(String(node?.['@type']||'')))continue;
+                    const agg=node?.aggregateRating;if(!agg)continue;
+                    const rating=Number(agg.ratingValue),scale=Number(agg.bestRating||10),count=Number(agg.reviewCount||agg.ratingCount||0);
+                    if(rating>0&&rating<=scale&&scale===10)return {rating,ratingScale:scale,reviewCount:count>0?count:null};
+                  }
+                }catch{}
+              }
+              for(const el of document.querySelectorAll('[data-testid="review-score-component"],[data-testid="review-score-right-component"]')){
+                if(!el.getClientRects().length)continue;
+                const text=String(el.innerText||'').trim();
+                const m=text.match(/(?:scored|punteggio|valutazione)\s*:?\s*(\d{1,2}(?:[.,]\d+)?)/i)||text.match(/^\s*(\d{1,2}(?:[.,]\d+)?)\b/);
+                const count=text.match(/([0-9][0-9.,\s]{0,12})\s*(?:recensioni|reviews)\b/i);
+                const rating=m?Number(m[1].replace(',','.')):null;
+                if(rating>0&&rating<=10)return {rating,ratingScale:10,reviewCount:count?Number(count[1].replace(/[^0-9]/g,'')):null};
+              }
+              return null;
+            }""")
+            if aggregate:
+                for key in ("rating","ratingScale","reviewCount"):
+                    if aggregate.get(key) is not None:
+                        base[key]=aggregate[key]
+        except Exception:
+            pass
         cards="[data-testid='review-card'],[data-testid='review-card-container'],[data-review-id],.review_list_new_item_block"
         for selector in ("[data-testid='review-score-component']","[data-testid='review-score-right-component']",
                          "button:has-text('Leggi tutte le recensioni')","button:has-text('Read all reviews')",
@@ -15152,9 +15185,26 @@ async def run(args: argparse.Namespace) -> dict:
             write_result(output,result)
             if specialist_id=="booking":
                 profile=(result.get("otaProfiles") or {}).get("booking") or {}
+                if not profile.get("url"):
+                    discovery=(result.get("discoveredSources") or {}).get("booking") or {}
+                    verified_url=str(discovery.get("url") or "") if discovery.get("identityVerified") is True else ""
+                    if not verified_url:
+                        verified_url=next((str(row.get("finalUrl") or row.get("sourceUrl") or "")
+                            for row in result.get("observations") or [] if row.get("otaId")=="booking"
+                            and row.get("sourceIdentityVerified") is True and not row.get("identityQuarantined")
+                            and _plausible_ota_listing_url("booking",str(row.get("finalUrl") or row.get("sourceUrl") or ""))),"")
+                    if verified_url:
+                        profile={"status":"verified_listing","url":verified_url}
                 try:
                     result["bookingReputation"]=await asyncio.wait_for(
                         booking_reputation_observation(context,profile,data,robots),timeout=100)
+                    review=result["bookingReputation"]
+                    rating,scale=review.get("rating"),review.get("ratingScale")
+                    if review.get("identityVerified") is True and isinstance(rating,(int,float)) and scale==10 and 0<rating<=10:
+                        result.setdefault("otaProfiles",{})["booking"]={
+                            "status":"sampled","rating":rating,"ratingScale":scale,"reviewCount":review.get("reviewCount"),
+                            "url":review.get("url"),"evidence":"Rating pubblico sulla scheda Booking verificata nella fase recensioni."
+                        }
                 except Exception as exc:
                     result["bookingReputation"]={"source":"Booking.com","status":"unavailable","sampleSize":0,
                         "evidence":"Lettura recensioni separata dalle tariffe: "+type(exc).__name__}
