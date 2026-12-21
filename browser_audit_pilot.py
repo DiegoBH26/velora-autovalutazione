@@ -12678,6 +12678,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
 
         async def advance_google_review_page():
             """Only explicit visible load-more/next controls inside this place's review panel."""
+            nonlocal page
             feed=page.locator("[data-velora-review-feed='1']")
             if not await feed.count():
                 return ""
@@ -12698,14 +12699,36 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                             if not (host=="google.com" or host.endswith(".google.com")) or "/maps/" not in target.path:
                                 continue
                         original=urlparse(page.url)
+                        previous_page=page
+                        before_pages=set(context.pages)
                         await item.click(timeout=1800)
                         await page.wait_for_timeout(1800)
+                        # The public review control may open another tab.
+                        # Read it only if Maps and property identity match.
+                        new_pages=[candidate for candidate in context.pages if candidate not in before_pages]
+                        if new_pages:
+                            candidate=new_pages[-1]
+                            try:
+                                await candidate.wait_for_load_state("domcontentloaded",timeout=6000)
+                                destination=urlparse(candidate.url)
+                                host=(destination.hostname or "").lower()
+                                titles=await candidate.locator("h1").all_text_contents()
+                                if ((host=="google.com" or host.endswith(".google.com"))
+                                    and "/maps/" in destination.path
+                                    and (any(specialist_booking_name_matches(name,t,city) for t in titles if t.strip())
+                                         or ("/maps/place/" in original.path and original.path.split("/data=")[0]==destination.path.split("/data=")[0]))):
+                                    page=candidate
+                                else:
+                                    await candidate.close()
+                                    return ""
+                            except Exception:
+                                return ""
                         current=urlparse(page.url)
                         host=(current.hostname or "").lower()
                         if not (host=="google.com" or host.endswith(".google.com")) or "/maps/" not in current.path:
                             await page.go_back(wait_until="domcontentloaded",timeout=12000)
                             return ""
-                        if original.path.split("/data=")[0]!=current.path.split("/data=")[0]:
+                        if page is previous_page and original.path.split("/data=")[0]!=current.path.split("/data=")[0]:
                             titles=await page.locator("h1").all_text_contents()
                             if not any(specialist_booking_name_matches(name,t,city) for t in titles if t.strip()):
                                 await page.go_back(wait_until="domcontentloaded",timeout=12000)
@@ -12810,7 +12833,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         # pagination click: that can reset it to the preview.
                         # Wait for the public UI to render the next batch.
                         state={}
-                        for wait_pass in range(8):
+                        for wait_pass in range(10):
                             state=await hotel_review_controls()
                             visible_source=str(state.get("source") or "").strip()
                             if visible_source:
@@ -12831,7 +12854,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         after_feed=await locate_google_review_feed()
                         public_notice=await page.evaluate(r"""() => /insieme limitato di dati di Google Maps|limited (?:set|amount) of (?:Google Maps )?data/i.test(document.body.innerText||'')""")
                         pagination_diagnostics.append({"control":selected,"newTexts":added,
-                            "source":source_filter,"cards":after_feed.get("cards"),"top":after_feed.get("top"),
+                            "source":source_filter,"url":page.url[:300],"browserPages":len(context.pages),
+                            "cards":after_feed.get("cards"),"top":after_feed.get("top"),
                             "total":after_feed.get("total"),"limitedViewNotice":bool(public_notice)})
                         if not added and debug_dir is not None:
                             try:
@@ -12843,7 +12867,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         await read_google_review_summary()
                         pagination_no_progress=0 if added else pagination_no_progress+1
                         if pagination_no_progress>=2:
-                            stop_reason="nessun nuovo testo dopo il comando pubblico di caricamento"
+                            stop_reason=("Google mostra un insieme limitato di dati: nessun altro testo reso accessibile"
+                                         if public_notice else "nessun nuovo testo dopo il comando pubblico di caricamento")
                             break
                         stagnant=0
                         continue
@@ -13014,7 +13039,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
             "hotelReviewPanel":hotel_panel,
-            "reviewReaderRevision":"ipazia-operator-flow-50pct-r3-20261221",
+            "reviewReaderRevision":"ipazia-public-review-view-r4-20261221",
             "sampleTarget":target,"sampleTargetPct":50 if review_count else None,
             "sampleTargetReached":target_reached,"stopReason":stop_reason,
             "workflowSteps":workflow_steps,
@@ -13035,6 +13060,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 f"recensioni totali {review_count if review_count is not None else 'n.d.'}; "
                 f"campione testuale analizzato {len(reviews)} su obiettivo {target}. "
                 f"Esito obiettivo: {'raggiunto' if target_reached else 'non raggiunto'}; motivo: {stop_reason}. "
+                f"Nuovi testi dopo caricamento: {sum(item.get('newTexts',0) for item in pagination_diagnostics)}. "
                 f"Copertura: {round(100*review_ratio,1) if review_ratio is not None else 'non calcolabile'}%; "
                 f"qualità campione: {sample_quality}; scorrimenti: {scroll_passes}. "
                 f"Layout hotel: {hotel_panel}; filtro fonte: {source_filter}; ordine: {sort_filter}; fonte rating: {rating_source}; tentativi pagina successiva: {pagination_attempts}. "
