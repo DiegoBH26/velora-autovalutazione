@@ -12374,28 +12374,62 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
               const sortRx=/pi[uù] pertinent|most relevant|pi[uù] recent|newest|most recent/i;
               const sourceRx=/tutte le recen|all reviews|recensioni (?:di |su )?google|google reviews/i;
               const summaryRx=/riepilogo delle recensioni google|google review summary/i;
-              const label=e=>clean((e.innerText||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('placeholder')||'')+' '+(e.getAttribute('title')||''));
+              const label=e=>e.tagName==='SELECT'?clean(e.selectedOptions[0]?.text||''):clean((e.innerText||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('placeholder')||'')+' '+(e.getAttribute('title')||''));
               const controls=[...document.querySelectorAll('button,[role="combobox"],select,[role="button"],input,[role="searchbox"],[contenteditable="true"]')].filter(visible);
               const search=controls.find(e=>searchRx.test(label(e)));
               const sort=controls.find(e=>sortRx.test(label(e))&&label(e).length<120);
               const source=controls.find(e=>sourceRx.test(label(e))&&label(e).length<120)
-                ||controls.find(e=>/^(?:Google|Solo Google)(?:\s*\([\d.,]+\))?$/i.test(clean(e.innerText||e.getAttribute('aria-label')))&&e.getAttribute('role')!=='option'&&(e.getAttribute('aria-haspopup')||e.getAttribute('role')==='combobox'||e.tagName==='BUTTON'));
+                ||controls.find(e=>/^(?:Google|Solo Google)(?:\s*\([\d.,]+\))?$/i.test(e.tagName==='SELECT'?label(e):clean(e.innerText||e.getAttribute('aria-label')))&&e.getAttribute('role')!=='option'&&(e.getAttribute('aria-haspopup')||e.getAttribute('role')==='combobox'||e.tagName==='BUTTON'||e.tagName==='SELECT'));
               const summary=[...document.querySelectorAll('h2,h3,[role="heading"],div,span')].find(e=>visible(e)&&e.children.length<=1&&summaryRx.test(clean(e.innerText||e.textContent))&&clean(e.innerText||e.textContent).length<90);
               const found=Boolean((search&&sort)||(search&&source)||(sort&&source)||(summary&&search)||(summary&&sort));
               return {found,search:search?label(search):'',sort:sort?label(sort):'',source:source?label(source):'',summary:!!summary,controls:controls.map(label).filter(t=>t&&t.length<120).slice(0,45)};
             }""")
         hotel_detection_log=[]
+        async def select_native_google_review_source():
+            """Identify the public source selector by its actual option labels."""
+            selects=page.locator("select")
+            for idx in range(min(await selects.count(),30)):
+                item=selects.nth(idx)
+                try:
+                    if not await item.is_visible(timeout=200):
+                        continue
+                    options=await item.evaluate("""e=>Array.from(e.options).map(o=>({label:o.text.trim(),value:o.value}))""")
+                    def normalized_label(label):
+                        return re.sub(r"\s*\([\d.,]+\)\s*$","",str(label or "")).strip().casefold()
+                    labels={normalized_label(o["label"]) for o in options}
+                    # This is the actual Google hotel source filter, not
+                    # the rating, sorting or guest-type selector.
+                    if not (labels.intersection({"tutte le recensioni","all reviews"}) and
+                            "google" in labels and labels.intersection({"booking.com","tripadvisor"})):
+                        continue
+                    target=next(o for o in options if normalized_label(o["label"])=="google")
+                    if await item.input_value()!=target["value"]:
+                        await item.select_option(value=target["value"],timeout=2000)
+                    await page.wait_for_timeout(1200)
+                    selected=await item.evaluate("""e=>e.selectedOptions[0]?.text.trim()||''""")
+                    if normalized_label(selected)=="google":
+                        return True
+                except Exception:
+                    continue
+            return False
+
         async def configure_hotel_review_panel():
             nonlocal hotel_panel,source_filter,sort_filter
             hotel_info=await hotel_review_controls()
             hotel_detection_log.append(hotel_info)
-            hotel_panel=bool(hotel_info.get("found")) or hotel_panel
+            native_google=await select_native_google_review_source()
+            hotel_panel=bool(hotel_info.get("found")) or hotel_panel or native_google
+            if native_google:
+                source_filter="Google"
+                hotel_detection_log.append({"source":"Google","selection":"native select selectedOptions verified"})
             if hotel_panel:
                 # The review source selector is a filter, not an expand-list
                 # button. Select Google only if that explicit option is offered.
                 for selector in ("button:has-text('Tutte le recensioni')","button:has-text('Tutte le recen')","[role='combobox']:has-text('Tutte le recen')",
                                  "[role='button']:has-text('Tutte le recen')","button[aria-label*='tutte le recen' i]","[role='combobox'][aria-label*='recension' i]",
                                  "button:has-text('All reviews')","[role='combobox']:has-text('All reviews')","[role='button']:has-text('All reviews')"):
+                    if native_google:
+                        break
                     loc=page.locator(selector).first
                     if not await loc.is_visible(timeout=300):
                         continue
@@ -12454,8 +12488,13 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 await page.wait_for_timeout(1000)
                 final_controls=await hotel_review_controls()
                 hotel_detection_log.append(final_controls)
-                if source_filter=="Google" and not re.search(r"google",final_controls.get("source",""),re.I):
-                    source_filter="Google non confermato"
+                if source_filter=="Google":
+                    if native_google:
+                        # Verify the selected value again after sorting.
+                        if not await select_native_google_review_source():
+                            source_filter="Google non confermato"
+                    elif not re.fullmatch(r"(?:Google|Solo Google|Recensioni (?:di |su )?Google|Google reviews)(?:\s*\([\d.,]+\))?",str(final_controls.get("source","")).strip(),re.I):
+                        source_filter="Google non confermato"
         try:
             await configure_hotel_review_panel()
         except Exception as exc:
