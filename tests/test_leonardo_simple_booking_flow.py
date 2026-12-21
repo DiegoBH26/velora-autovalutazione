@@ -219,8 +219,23 @@ class TestLeonardoBookingFlow(unittest.TestCase):
                         relevant.index("await build_site_audit("))
         self.assertLess(relevant.index("await probe_direct_stays("),
                         relevant.index("pilot.frontend_photo_audit("))
-        self.assertIn('if not int(direct_stays.get("searchedTotal") or 0):',relevant)
-        self.assertIn('"status":"deferred_until_direct_search"',relevant)
+        # The commercial attempt still comes first, but the independent
+        # site-photo audit must run even when no availability search succeeded.
+        self.assertNotIn('"status":"deferred_until_direct_search"',relevant)
+        self.assertIn('photos["independentOfCommercialSearch"]=True',relevant)
+        self.assertIn('photos["commercialSearchPerformed"]=bool(int(direct_stays.get("searchedTotal") or 0))',relevant)
+        import ast
+        tree=ast.parse(network)
+        parents={child:parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        calls=[node for node in ast.walk(tree) if isinstance(node,ast.Call)
+               and isinstance(node.func,ast.Attribute) and node.func.attr=="frontend_photo_audit"]
+        self.assertTrue(calls)
+        for call in calls:
+            node=call
+            while node in parents:
+                node=parents[node]
+                if isinstance(node,ast.If):
+                    self.assertNotIn("searchedTotal",ast.unparse(node.test))
 
     def test_header_prenota_is_scored_above_other_booking_links(self):
         import inspect
