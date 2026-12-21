@@ -550,6 +550,9 @@ def integrate_booking_reputation(property_id, trigger):
         except (OSError,ValueError,TypeError):
             return
         source_run=str(booking.get("completedAt") or booking.get("createdAt") or "")
+        sample=int(rep.get("sampleSize") or 0)
+        has_text=rep.get("status")=="sampled" and sample>0
+        diagnostic=str(rep.get("evidence") or rep.get("status") or "esito non disponibile")[:155]
         if trigger=="booking":
             strong=", ".join(str(x.get("theme",""))+" ("+str(x.get("count",0))+")" for x in rep.get("strengths") or [])
             weak=", ".join(str(x.get("theme",""))+" ("+str(x.get("count",0))+")" for x in rep.get("weaknesses") or [])
@@ -559,9 +562,10 @@ def integrate_booking_reputation(property_id, trigger):
                 "rating":rep.get("rating"),"ratingScale":rep.get("ratingScale"),
                 "reviewCount":rep.get("reviewCount"),"sampleSize":rep.get("sampleSize",0),
                 "strengthCount":len(rep.get("strengths") or []),"weaknessCount":len(rep.get("weaknesses") or []),
-                "message":"Minerva a Ipazia: Booking · campione "+str(rep.get("sampleSize",0))+
+                "message":("Minerva a Ipazia: Booking · campione "+str(sample)+
                     ". Forze: "+(strong or "non emerse")[:65]+". Criticità: "+(weak or "non emerse")[:65]+
-                    ". Dettagli nel risultato reputazione."
+                    ". Dettagli nel risultato reputazione.") if has_text else
+                    "Minerva a Ipazia: recensioni testuali NON acquisite. "+diagnostic
             })
             for field,label in (("strengths","Punto di forza"),("weaknesses","Criticità")):
                 for theme in (rep.get(field) or [])[:4]:
@@ -593,7 +597,8 @@ def integrate_booking_reputation(property_id, trigger):
             agent_mailbox_publish(property_id,"reviews","reputation_integrated",{
                 "recipient":"booking","sourceRun":source_run,"status":rep.get("status",""),
                 "sampleSize":rep.get("sampleSize",0),
-                "message":"Ipazia: dati di Minerva acquisiti. Campioni Google e Booking distinti, pronti per il confronto dei temi; nessuna seconda visita a Booking."
+                "message":("Ipazia: dati di Minerva acquisiti. Campioni Google e Booking distinti, pronti per il confronto dei temi; nessuna seconda visita a Booking."
+                    if has_text else "Ipazia: ricevuto esito incompleto di Minerva. Confronto testuale Booking non disponibile; nessuna conclusione e nessuna seconda visita.")
             })
         except (OSError,ValueError,TypeError):
             return
