@@ -12293,6 +12293,7 @@ async def google_reputation_observation(context, data: dict) -> dict:
                 const dateNode=card.querySelector('.rsqaWe,.xRkPPb,.DU9Pgb');
                 const hasResponse=!!card.querySelector('.CDe7pd,[data-review-owner-response],.wiI7pd + div .CDe7pd');
                 out.push({
+                  id:card.getAttribute('data-review-id')||'',
                   text:text.slice(0,2200),
                   stars:starMatch ? Number(starMatch[1].replace(',','.')) : null,
                   date:clean(dateNode?.textContent).slice(0,100),
@@ -12314,9 +12315,19 @@ async def google_reputation_observation(context, data: dict) -> dict:
         scroll_passes=0
         for _ in range(32):
             try:
+                # Expand visible reviews before retaining them, so a virtualized
+                # list cannot discard the longer version on the next scroll.
+                more=page.locator("[data-review-id] button:has-text('Altro'),[data-review-id] button:has-text('More'),button[jsaction*='review.expand']")
+                for idx in range(min(await more.count(),15)):
+                    try:
+                        item=more.nth(idx)
+                        if await item.is_visible(timeout=100):
+                            await item.click(timeout=450)
+                    except Exception:
+                        pass
                 for row in await read_visible_google_reviews():
-                    key=re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
-                    if key:
+                    key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
+                    if key and len(str(row.get('text') or ''))>=len(str((collected_reviews.get(key) or {}).get('text') or '')):
                         collected_reviews[key]=row
                 if len(collected_reviews)>=100:
                     break
@@ -12365,8 +12376,8 @@ async def google_reputation_observation(context, data: dict) -> dict:
             pass
 
         for row in await read_visible_google_reviews():
-            key=re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
-            if key:
+            key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
+            if key and len(str(row.get('text') or ''))>=len(str((collected_reviews.get(key) or {}).get('text') or '')):
                 collected_reviews[key]=row
         reviews=list(collected_reviews.values())[:100]
 
