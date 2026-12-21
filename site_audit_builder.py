@@ -109,6 +109,7 @@ def robots_allowed(url, cache):
     if origin not in cache:
         try:
             r = requests.get(origin + "/robots.txt", timeout=12, headers={"User-Agent": BOT_UA})
+            cache[("robots_diagnostic",origin)]={"url":origin+"/robots.txt","httpStatus":r.status_code}
             if r.status_code == 404:
                 cache[origin] = True
             elif r.status_code == 200:
@@ -117,7 +118,8 @@ def robots_allowed(url, cache):
                 cache[origin] = p
             else:
                 cache[origin] = None
-        except Exception:
+        except Exception as exc:
+            cache[("robots_diagnostic",origin)]={"url":origin+"/robots.txt","error":type(exc).__name__}
             cache[origin] = None
     p = cache[origin]
     if isinstance(p, bool):
