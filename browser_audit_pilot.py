@@ -12345,11 +12345,68 @@ async def google_reputation_observation(context, data: dict) -> dict:
         except Exception:
             pass
 
+        # Locate the actual reviews feed, not the hotel overview's five-card
+        # preview. Scope scroll to a visible container containing guest cards.
+        async def locate_google_review_feed():
+            return await page.evaluate(r"""() => {
+              const cards=[...document.querySelectorAll('[data-review-id],.jftiEf')].filter(e=>e.getClientRects().length);
+              const candidates=new Map();
+              for(const card of cards){
+                for(let p=card.parentElement;p&&p!==document.body;p=p.parentElement){
+                  const s=getComputedStyle(p),r=p.getBoundingClientRect();
+                  if(!/(auto|scroll|overlay)/.test(s.overflowY)||p.clientHeight<100||p.scrollHeight<=p.clientHeight+10)continue;
+                  if(r.width<150||r.right<=0||r.left>=innerWidth)continue;
+                  const old=candidates.get(p)||0;candidates.set(p,old+1);
+                }
+              }
+              const ranked=[...candidates].sort((a,b)=>b[1]-a[1]||a[0].clientHeight-b[0].clientHeight);
+              document.querySelectorAll('[data-velora-review-feed]').forEach(e=>e.removeAttribute('data-velora-review-feed'));
+              if(!ranked.length)return {cards:cards.length,found:false};
+              const [feed,n]=ranked[0];feed.setAttribute('data-velora-review-feed','1');
+              const r=feed.getBoundingClientRect();
+              return {found:true,cards:n,top:feed.scrollTop,height:feed.clientHeight,total:feed.scrollHeight,
+                x:Math.max(1,Math.min(innerWidth-1,r.left+r.width/2)),
+                y:Math.max(1,Math.min(innerHeight-1,r.top+r.height/2))};
+            }""")
+
+        # Google hotel listings sometimes expose a short preview before the
+        # full review list. A dedicated visible button/link/tab must be used.
+        async def open_google_full_reviews():
+            for selector in (
+                "[role='tab'][aria-label*='recension' i]","[role='tab'][aria-label*='review' i]",
+                "button[jsaction*='moreReviews']","button:has-text('Leggi tutte le recensioni')",
+                "button:has-text('Visualizza tutte le recensioni')","button:has-text('Mostra tutte le recensioni')",
+                "button:has-text('Tutte le recensioni')","button:has-text('Altre recensioni')",
+                "a:has-text('Tutte le recensioni')","a:has-text('Altre recensioni')",
+                "button:has-text('Read all reviews')","button:has-text('See all reviews')",
+                "button:has-text('More reviews')","a:has-text('All reviews')"
+            ):
+                try:
+                    loc=page.locator(selector).first
+                    if not await loc.is_visible(timeout=250) or await loc.get_attribute("aria-selected")=="true":
+                        continue
+                    await loc.click(timeout=1400)
+                    await page.wait_for_timeout(1700)
+                    # Only accept a panel in the already verified Google Maps
+                    # place. Do not follow third-party hotel review links.
+                    if "/maps/" not in page.url or not (urlparse(page.url).hostname or "").endswith("google.com"):
+                        await page.go_back(wait_until="domcontentloaded",timeout=12000)
+                        continue
+                    feed=await locate_google_review_feed()
+                    if feed.get("found") or feed.get("cards",0)>5:
+                        return selector
+                except Exception:
+                    continue
+            return ""
+
         async def read_visible_google_reviews():
             try:
                 return await page.evaluate(r"""() => {
               const clean=(v)=>String(v||'').replace(/\s+/g,' ').trim();
-              let cards=Array.from(document.querySelectorAll('div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role="article"]'));
+              const feed=document.querySelector('[data-velora-review-feed]')||document;
+              let cards=Array.from(feed.querySelectorAll('div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role="article"]')).filter(c=>c.getClientRects().length);
+              const identified=cards.filter(c=>c.hasAttribute('data-review-id')||c.classList.contains('jftiEf'));
+              if(identified.length)cards=identified;
               if (!cards.length) {
                 const starNodes=Array.from(document.querySelectorAll('[role="img"][aria-label*="stell" i], [role="img"][aria-label*="star" i]'));
                 const inferred=[];
@@ -12413,14 +12470,27 @@ async def google_reputation_observation(context, data: dict) -> dict:
                 return []
 
         collected_reviews={}
+        scroll_diagnostics=[]
+        full_panel_retry=False
+        try:
+            initial_feed=await locate_google_review_feed()
+            if initial_feed.get("cards",0)<=5:
+                selected=await open_google_full_reviews()
+                if selected:
+                    review_open_evidence+=" · pannello completo: "+selected
+                    opened=True
+            scroll_diagnostics.append(await locate_google_review_feed())
+        except Exception as exc:
+            scroll_diagnostics.append({"error":type(exc).__name__})
         card_selector="div.jftiEf[data-review-id], div[data-review-id], div.jftiEf, div[role=\"article\"]"
         # Carica un campione più ampio, solo nel pannello pubblico recensioni.
         # Fermati se sette scorrimenti consecutivi non restituiscono nuovi testi.
         stagnant=0
         previous_card_count=0
         scroll_passes=0
-        for _ in range(32):
+        for _ in range(55):
             try:
+                feed=await locate_google_review_feed()
                 # Expand visible reviews before retaining them, so a virtualized
                 # list cannot discard the longer version on the next scroll.
                 more=page.locator("[data-review-id] button:has-text('Altro'),[data-review-id] button:has-text('More'),button[jsaction*='review.expand']")
@@ -12444,9 +12514,29 @@ async def google_reputation_observation(context, data: dict) -> dict:
                 else:
                     stagnant=0
                     previous_card_count=len(collected_reviews)
+                if stagnant>=4 and len(collected_reviews)<=5 and not full_panel_retry:
+                    full_panel_retry=True
+                    selected=await open_google_full_reviews()
+                    if selected:
+                        review_open_evidence+=" · recupero elenco: "+selected
+                        opened=True
+                        stagnant=0
+                        continue
                 if (stagnant>=4 and count>=100) or stagnant>=7 or len(collected_reviews)>=100:
                     break
                 scroll_passes+=1
+                if feed.get("found"):
+                    # Mouse wheel targets the actual feed, and incremental
+                    # scrolling is bounded so intermediate virtual cards load.
+                    await page.mouse.move(feed["x"],feed["y"])
+                    await page.mouse.wheel(0,max(350,int(feed["height"]*0.85)))
+                    await page.wait_for_timeout(1200)
+                    after=await locate_google_review_feed()
+                    if after.get("found") and after.get("top")==feed.get("top"):
+                        await page.evaluate("""() => {const e=document.querySelector('[data-velora-review-feed]');if(e)e.scrollBy(0,Math.max(350,e.clientHeight*0.85));}""")
+                    if len(scroll_diagnostics)<15:
+                        scroll_diagnostics.append({"pass":scroll_passes,"before":feed.get("top"),"after":after.get("top"),"cards":after.get("cards"),"texts":len(collected_reviews)})
+                    continue
                 if count:
                     last=cards.nth(count-1)
                     # Google Maps uses a virtualized review feed: jumping
@@ -12555,6 +12645,7 @@ async def google_reputation_observation(context, data: dict) -> dict:
             "sampleCoveragePct":round(100*review_ratio,1) if review_ratio is not None else None,
             "scrollPasses":scroll_passes,
             "panelOpened":bool(opened),
+            "scrollDiagnostics":scroll_diagnostics,
             **analysis,
             "evidence":(
                 f"Google Maps: scheda «{observed_name or name}»; "
@@ -12562,8 +12653,10 @@ async def google_reputation_observation(context, data: dict) -> dict:
                 f"recensioni totali {review_count if review_count is not None else 'n.d.'}; "
                 f"campione testuale analizzato {len(reviews)}. "
                 f"Copertura: {round(100*review_ratio,1) if review_ratio is not None else 'non calcolabile'}%; "
-                f"qualità campione: {sample_quality}. "
-                "Nessuna ricorrenza = nessuna ricorrenza dimostrata nel campione, NON assenza di punti di forza."
+                f"qualità campione: {sample_quality}; scorrimenti: {scroll_passes}. "
+                f"Pannello: {review_open_evidence or 'non confermato'}. "
+                + ("Il frontend non ha reso disponibili altri testi dopo i tentativi; campione incompleto. " if sample_quality=="limited" else "")
+                + "Nessuna ricorrenza = nessuna ricorrenza dimostrata nel campione, NON assenza di punti di forza."
             )[:900],
         }
     except Exception as exc:
