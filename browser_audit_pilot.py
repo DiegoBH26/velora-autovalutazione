@@ -12322,8 +12322,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         # If the first click only exposed a preview, use the dedicated Reviews tab.
         try:
             for selector in ("[role='tab'][aria-label*='recension' i]","[role='tab'][aria-label*='review' i]",
-                             "button[jsaction*='moreReviews']","button:has-text('Tutte le recensioni')",
-                             "button:has-text('All reviews')"):
+                             "button[jsaction*='moreReviews']","button:has-text('Leggi tutte le recensioni')",
+                             "button:has-text('Read all reviews')"):
                 loc=page.locator(selector).first
                 if await loc.is_visible(timeout=350):
                     selected=await loc.get_attribute("aria-selected")
@@ -12535,7 +12535,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
 
         async def read_visible_google_reviews():
             try:
-                return await page.evaluate(r"""() => {
+                return await page.evaluate(r"""({hotelPanel,googleSelected}) => {
               const clean=(v)=>String(v||'').replace(/\s+/g,' ').trim();
               const textSelector='.wiI7pd,[data-review-text],span[jsname="bN97Pc"],[class*="review-text"],.MyEned';
               const starSelector='[role="img"][aria-label*="stell" i],[role="img"][aria-label*="star" i],.kvMYJc[aria-label]';
@@ -12563,11 +12563,21 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 }
               }
               const byId=new Map(),byText=new Set();
-              let ratingOnly=0,discarded=0;
+              let ratingOnly=0,discarded=0,otherSource=0;
               const cleanText=(v)=>clean(v).replace(/\s*(?:Mostra altro|Show more|Read more|Leggi di più)\s*$/i,'').trim();
               for(const card of candidates){
                 const starNode=card.querySelector(starSelector);
-                const starMatch=clean(starNode?.getAttribute('aria-label')).match(/([1-5](?:[.,]\d)?)/);
+                const scoreLine=String(card.innerText||'').split(/\n+/).map(clean).find(s=>/^[1-5](?:[.,]\d)?\s*\/\s*5\b/.test(s))||'';
+                const starMatch=(clean(starNode?.getAttribute('aria-label'))||scoreLine).match(/([1-5](?:[.,]\d)?)/);
+                if(hotelPanel&&!googleSelected){
+                  // The hotel feed can mix OTA reviews with Google comments.
+                  // Never count an OTA review twice in Google and Booking.
+                  const headerLines=String(card.innerText||'').split(/\n+/).map(clean).slice(0,10);
+                  const source=headerLines.find(s=>/\b(?:su|on|from)\s+(?:google|booking(?:\.com)?|tripadvisor|expedia|agoda|hotels\.com)\b/i.test(s));
+                  const logo=[...card.querySelectorAll('img[alt],[aria-label]')].find(e=>/^(?:google|booking(?:\.com)?|tripadvisor|expedia|agoda|hotels\.com)$/i.test(clean(e.getAttribute('alt')||e.getAttribute('aria-label'))));
+                  const provider=source||clean(logo?.getAttribute('alt')||logo?.getAttribute('aria-label'));
+                  if(!/\bgoogle\b/i.test(provider)||/\bbooking|tripadvisor|expedia|agoda|hotels\.com/i.test(provider)){otherSource++;continue;}
+                }
                 const nodes=[...card.querySelectorAll(textSelector)].filter(el=>el.getClientRects().length&&!el.closest('[data-review-owner-response],.CDe7pd'));
                 const values=nodes.map(el=>cleanText(el.innerText||el.textContent)).filter(Boolean);
                 // Only actual guest comment text, not names, travel type,
@@ -12585,8 +12595,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 if(!byId.has(key)||byId.get(key).text.length<row.text.length)byId.set(key,row);
               }
               const out=[...byId.values()].slice(0,100);
-              return {rows:out,rawNodes:raw.length,uniqueCards:candidates.size,ratingOnly,discarded};
-            }""")
+              return {rows:out,rawNodes:raw.length,uniqueCards:candidates.size,ratingOnly,discarded,otherSource};
+            }""",{"hotelPanel":hotel_panel,"googleSelected":source_filter=="Google"})
             except Exception as exc:
                 return {"rows":[],"error":type(exc).__name__}
 
@@ -12616,10 +12626,13 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 # Expand visible reviews before retaining them, so a virtualized
                 # list cannot discard the longer version on the next scroll.
                 more=page.locator("[data-review-id] button:has-text('Altro'),[data-review-id] button:has-text('More'),button[jsaction*='review.expand']")
-                for idx in range(min(await more.count(),15)):
+                for idx in range(min(await more.count(),30)):
                     try:
                         item=more.nth(idx)
-                        if await item.is_visible(timeout=100):
+                        # is_visible does not mean in the viewport. Clicking
+                        # an older offscreen expand button scrolls back up.
+                        in_view=await item.evaluate("""e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=100&&r.bottom<=innerHeight-8&&r.left>=0&&r.right<=innerWidth;}""",timeout=300)
+                        if in_view and await item.is_visible(timeout=100):
                             await item.click(timeout=450)
                     except Exception:
                         pass
@@ -12671,8 +12684,12 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     if hotel_panel and after.get("found") and after.get("top",0)+after.get("height",0)>=after.get("total",0)-25:
                         # Give the public list time to append the next batch.
                         await page.wait_for_timeout(1800)
-                    if len(scroll_diagnostics)<15:
-                        scroll_diagnostics.append({"pass":scroll_passes,"before":feed.get("top"),"after":after.get("top"),"cards":after.get("cards"),"texts":len(collected_reviews)})
+                    # Scrolling through long reviews is still progress,
+                    # even when the next review batch has not appeared yet.
+                    if hotel_panel and after.get("found") and after.get("top",0)>feed.get("top",0)+10:
+                        stagnant=0
+                    if len(scroll_diagnostics)<30:
+                        scroll_diagnostics.append({"pass":scroll_passes,"before":feed.get("top"),"after":after.get("top"),"height":after.get("height"),"total":after.get("total"),"cards":after.get("cards"),"texts":len(collected_reviews)})
                     continue
                 if count:
                     last=cards.nth(count-1)
@@ -12811,7 +12828,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 f"Copertura: {round(100*review_ratio,1) if review_ratio is not None else 'non calcolabile'}%; "
                 f"qualità campione: {sample_quality}; scorrimenti: {scroll_passes}. "
                 f"Layout hotel: {hotel_panel}; filtro fonte: {source_filter}; ordine: {sort_filter}. "
-                f"Elementi DOM: {final_extract.get('rawNodes','n.d.')}; schede candidate: {final_extract.get('uniqueCards','n.d.')}; testi leggibili finali: {len(final_extract.get('rows') or [])}; senza testo: {final_extract.get('ratingOnly','n.d.')}. "
+                f"Elementi DOM: {final_extract.get('rawNodes','n.d.')}; schede candidate: {final_extract.get('uniqueCards','n.d.')}; testi leggibili finali: {len(final_extract.get('rows') or [])}; senza testo: {final_extract.get('ratingOnly','n.d.')}; fonte non Google/non verificata: {final_extract.get('otherSource','n.d.')}. "
                 f"Pannello: {review_open_evidence or 'non confermato'}. "
                 + ("Screenshot diagnostico locale: "+screenshot_path+". " if screenshot_path else "")
                 + ("Il frontend non ha reso disponibili altri testi dopo i tentativi; campione incompleto. " if sample_quality=="limited" else "")
