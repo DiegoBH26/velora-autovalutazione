@@ -17,6 +17,9 @@ type StoredQuote = {
   origin?:string;
 };
 type Source = {status?:string;identityVerified?:boolean;presenceDetected?:boolean;candidateUrl?:string;url?:string};
+type ReviewTheme = {theme:string;count?:number;examples?:string[];action?:string};
+type ReviewSample = {status?:string;rating?:number|null;ratingScale?:number|null;reviewCount?:number|null;sampleSize?:number;
+  strengths?:ReviewTheme[];weaknesses?:ReviewTheme[];isolatedSignals?:ReviewTheme[];positiveSignals?:ReviewTheme[]};
 type Pilot = {
   observations?:Observation[];
   discoveredSources?:Record<string,Source>;
@@ -30,8 +33,8 @@ type Pilot = {
   navigationAudit?:{status?:string;pagesVisited?:number;internalLinksSeen?:number;failedPages?:unknown[];evidence?:string};
   photoAudit?:{status?:string;score?:number;imageCount?:number;highResolutionCount?:number;
     strengths?:string[];gaps?:string[];actions?:string[]};
-  reputation?:{status?:string;rating?:number|null;reviewCount?:number|null;sampleSize?:number;
-    strengths?:Array<{theme:string;count?:number}>;weaknesses?:Array<{theme:string;count?:number}>};
+  reputation?:ReviewSample;
+  bookingReputation?:ReviewSample;
   plan?:Array<{checkin?:string;checkout?:string}>;
 };
 type Distribution = {
@@ -309,11 +312,41 @@ export function buildFrontendConsultingReportHtml(input:FrontendReportInput):str
     photoStrengths?"Aspetti positivi: "+photoStrengths+".":"",
     photoGaps?"Da migliorare: "+photoGaps+".":"",
   ].filter(Boolean).join(" · "):"Audit fotografico non disponibile.";
-  const reviewText=reviews?.status==="sampled"?
-    "Campione: "+(reviews.sampleSize||0)+" recensioni. "+
-    (strengths?"Aspetti apprezzati: "+strengths+". ":"")+
-    (weaknesses?"Temi critici ricorrenti: "+weaknesses+".":"Nessuna criticità ricorrente verificabile nel campione.") :
-    "Analisi testuale delle recensioni non disponibile o insufficiente.";
+  const bookingReviews=pilot?.bookingReputation;
+  const bookingProfile=pilot?.otaProfiles?.booking;
+  const reviewPlatforms=[
+    {name:"Google",sample:reviews,rating:reviews?.rating,scale:5,total:reviews?.reviewCount},
+    {name:"Booking.com",sample:bookingReviews,rating:bookingProfile?.status==="sampled"?bookingProfile.rating:null,
+      scale:bookingProfile?.ratingScale||10,total:bookingReviews?.reviewCount??bookingProfile?.reviewCount},
+  ];
+  const validRatings=reviewPlatforms.filter(p=>p.rating!=null&&Number.isFinite(p.rating)&&Number(p.rating)>0&&Number(p.rating)<=p.scale);
+  const countsKnown=validRatings.length>0&&validRatings.every(p=>Number(p.total)>0);
+  const totalReviews=countsKnown?validRatings.reduce((s,p)=>s+Number(p.total),0):0;
+  const weightedRating=totalReviews?validRatings.reduce((s,p)=>s+Number(p.rating)/p.scale*10*Number(p.total),0)/totalReviews:null;
+  const reviewText="Campione: "+reviewPlatforms.reduce((s,p)=>s+(p.sample?.sampleSize||0),0)+" recensioni testuali. "+
+    (weightedRating!==null?"Rating ponderato: "+weightedRating.toLocaleString("it-IT",{maximumFractionDigits:2})+"/10 ("+validRatings.length+" piattaforme, "+totalReviews+" recensioni pubblicate). ":"Rating ponderato non calcolabile con i dati disponibili. ");
+  const reviewTable=table(["Fonte","Rating originale","Recensioni pubblicate","Testi analizzati"],reviewPlatforms.map(p=>[
+    clean(p.name),p.rating!=null?clean(String(p.rating)+"/"+p.scale):"n.d.",
+    p.total==null?"n.d.":clean(String(p.total)),p.sample?.sampleSize==null?"Da acquisire":clean(String(p.sample.sampleSize)),
+  ]),"Nessuna piattaforma verificata.");
+  const themes=(kind:"strengths"|"weaknesses")=>{
+    const groups=new Map<string,{sources:string[];examples:string[];action?:string;count:number}>();
+    reviewPlatforms.forEach(p=>(p.sample?.[kind]||[]).forEach(item=>{
+      const row=groups.get(item.theme)||{sources:[],examples:[],action:item.action,count:0};
+      row.count+=item.count||0;
+      row.sources.push(p.name+" "+(item.count??"n.d."));
+      if(item.examples?.[0])row.examples.push(p.name+": "+item.examples[0]);
+      groups.set(item.theme,row);
+    }));
+    return [...groups.entries()].sort((a,b)=>b[1].count-a[1].count).slice(0,6).map(([theme,row])=>
+      "<p><b>"+clean(theme)+"</b> · "+clean(row.sources.join(" / "))+
+      (row.sources.length>1?" · entrambe le piattaforme":"")+
+      (row.examples.length?"<small>"+clean(row.examples.join(" | "))+"</small>":"")+
+      (kind==="weaknesses"&&row.action?"<small>Azione: "+clean(row.action)+"</small>":"")+"</p>").join("");
+  };
+  const reviewDetails=reviewTable+"<h3>Punti di forza ricorrenti</h3>"+
+    (themes("strengths")||"<p>Nessun tema ricorrente verificato.</p>")+"<h3>Criticità ricorrenti</h3>"+
+    (themes("weaknesses")||"<p>Nessuna criticità ricorrente verificata nel campione.</p>");
   const summary=channelsWithValid?
     "Le rilevazioni documentano prezzi verificati su "+channelsWithValid+
     " OTA nel campione analizzato. "+(input.asymmetries.length?
@@ -426,7 +459,7 @@ export function buildFrontendConsultingReportHtml(input:FrontendReportInput):str
     '<p>Verifiche consigliate: navigazione mobile, chiarezza della CTA «Prenota», selezione date, ospiti, preventivo finale e condizioni. Il checkout non è certificato dal solo scraping.</p></div>'+
     '<h2>Fotografie</h2><div class="card wide"><p>'+text(photoText)+'</p>'+
     '<p class="muted">L’indice fotografico è tecnico: non costituisce una valutazione estetica certificata.</p></div>'+
-    '<h2>Reputazione online</h2><div class="card wide"><p>'+text(reviewText)+'</p>'+
+    '<h2>Reputazione online</h2><div class="card wide"><p>'+text(reviewText)+'</p>'+reviewDetails+
     '<p class="muted">Solo recensioni pubbliche campionate. I temi non equivalgono a statistiche complete degli ospiti.</p></div>'+
     '<h2>Osservazioni operative</h2><p class="muted">Il confronto definitivo delle performance commerciali richiede accesso a PMS, channel manager, booking engine e dati storici della struttura: non è ricostruibile con certezza dal solo frontend.</p>';
   const p4=
