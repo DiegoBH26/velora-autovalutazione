@@ -57,6 +57,38 @@ class DirectCtaToOtaTests(unittest.TestCase):
                 self.assertEqual(found["status"],"provider_identified")
                 self.assertEqual(found["provider"],provider)
 
+    def test_praenoto_is_recognized_from_direct_booking_link(self):
+        detector=self.detector()
+        url="https://maisondenri.s1.praenoto.it/booking-engine/"
+        result=detector("https://maisondenri.com/",'<a href="'+url+'">Prenota</a>')
+        self.assertEqual(result["status"],"provider_identified")
+        self.assertEqual(result["provider"],"Praenoto (Booking Designer)")
+        self.assertEqual(result["url"],url)
+        self.assertEqual(detector(url,"")["provider"],result["provider"])
+
+    def test_unverified_robots_preserves_engine_identity_without_search(self):
+        import asyncio
+        import sys
+        from datetime import date,timedelta
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from velora_direct_stays import probe_direct_stays
+        url="https://maisondenri.s1.praenoto.it/booking-engine/"
+        def permission(target,cache):
+            cache[("robots_diagnostic","https://maisondenri.s1.praenoto.it")]={
+                "url":"https://maisondenri.s1.praenoto.it/robots.txt","httpStatus":403}
+            return None
+        checkin=date.today()+timedelta(days=30)
+        rows=[{"checkin":checkin.isoformat(),"checkout":(checkin+timedelta(days=3)).isoformat(),
+                "adults":2,"status":"direct_master_requested"}]
+        stub=SimpleNamespace(public_url=lambda url:url,robots_allowed=permission)
+        with patch.dict(sys.modules,{"site_audit_builder":stub}):
+            result=asyncio.run(probe_direct_stays(url,rows))
+        self.assertEqual(result["status"],"robots_unverified")
+        self.assertEqual(result["searchedTotal"],0)
+        self.assertEqual(result["robotsDiagnostic"]["httpStatus"],403)
+        self.assertIn(url,result["evidence"][0])
+
     def test_unrelated_booking_link_not_assumed_to_be_booking_cta(self):
         detector=self.detector()
         html='<footer><a href="https://www.booking.com">Booking.com</a></footer>'
