@@ -81,7 +81,7 @@ class IpaziaHotelPaginationTests(unittest.IsolatedAsyncioTestCase):
         factory=ast.parse("def make_helper():\n    page=initial_page\n    return advance_google_review_page\n")
         factory.body[0].body.insert(1,HELPER)
         exec(compile(ast.fix_missing_locations(factory),"ipazia-pagination","exec"),scope)
-        return await scope["make_helper"]()
+        return await scope["make_helper"]()()
 
     async def test_real_load_more_clicked_not_source_filter(self):
         source=FakeItem("Tutte le recensioni")
