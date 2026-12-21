@@ -32,7 +32,8 @@ class LeonardoCalendarAndDiagnosticsR11(unittest.TestCase):
         self.assertIn("function formatLeonardoTechnicalLog(result: BrowserPilotResult)",APP)
         self.assertIn("loadLeonardoTechnicalLog()",APP)
         self.assertIn("Leonardo · Log tecnico effettivo del booking engine",APP)
-        self.assertIn("Ricerca NON eseguita",APP)
+        self.assertIn("Ricerca tariffe NON eseguita",APP)
+        self.assertIn("Booking engine: accesso non verificato",APP)
         self.assertIn("Copia log",APP)
         self.assertIn("bg-[#FFF9EC]",APP)
 
