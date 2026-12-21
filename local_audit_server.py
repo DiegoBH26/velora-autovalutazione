@@ -563,6 +563,16 @@ def integrate_booking_reputation(property_id, trigger):
                     ". Forze: "+(strong or "non emerse")[:65]+". Criticità: "+(weak or "non emerse")[:65]+
                     ". Dettagli nel risultato reputazione."
             })
+            for field,label in (("strengths","Punto di forza"),("weaknesses","Criticità")):
+                for theme in (rep.get(field) or [])[:4]:
+                    examples=theme.get("examples") or []
+                    agent_mailbox_publish(property_id,"booking","reputation_shared",{
+                        "recipient":"reviews","propertyName":booking.get("propertyName",""),
+                        "sourceRun":source_run,"status":rep.get("status",""),
+                        "message":label+": "+str(theme.get("theme") or "")+" · "+
+                            str(theme.get("count") or 0)+" recensioni. "+
+                            ("Esempio: "+str(examples[0])[:115] if examples else "")
+                    })
         target=agent_output(property_id,"reviews")
         try:
             reviews=json.loads(target.read_text(encoding="utf-8"))
