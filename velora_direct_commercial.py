@@ -3,9 +3,10 @@ Nessun acquisto, login, elusione di controlli o navigazione aggressiva.
 """
 from __future__ import annotations
 import re
+import asyncio
 from urllib.parse import urlparse, urljoin
 from site_audit_builder import public_url, robots_allowed
-from booking_engine import detect_booking_engine
+from booking_engine import detect_booking_engine, _is_ota
 from playwright.async_api import async_playwright
 
 def _safe(url):
@@ -27,11 +28,11 @@ async def follow_booking_cta(site_url, engine, *, timeout_ms=18000):
         evidence["evidence"].append("Visita CTA non autorizzata o sito non valido.")
         return evidence
     is_ota=engine.get("status")=="ota_redirect"
-    source=engine.get("otaSourcePage") if is_ota else site_url
+    source=engine.get("otaSourcePage") if is_ota else (engine.get("sourcePage") or site_url)
     source=source if (_safe(source) and
         (urlparse(source).hostname or "").lower().removeprefix("www.")==
         (urlparse(site_url).hostname or "").lower().removeprefix("www.")) else site_url
-    if robots_allowed(source,{}) is False:
+    if robots_allowed(source,{}) is not True:
         evidence["evidence"].append("Pagina contenente il pulsante Prenota non accessibile secondo robots.txt.")
         return evidence
     async with async_playwright() as pw:
@@ -39,13 +40,59 @@ async def follow_booking_cta(site_url, engine, *, timeout_ms=18000):
         try:
             context=await browser.new_context(locale="it-IT",timezone_id="Europe/Rome")
             page=await context.new_page()
+            robot_cache={}
+            blocked_navigation=[]
+            async def guard_navigation(route):
+                request=route.request
+                if request.is_navigation_request():
+                    try:
+                        destination=public_url(request.url)
+                        if request.method!="GET" or await asyncio.to_thread(robots_allowed,destination,robot_cache) is not True:
+                            blocked_navigation.append(destination.split("?")[0])
+                            await route.abort()
+                            return
+                    except Exception:
+                        await route.abort()
+                        return
+                await route.continue_()
+            await context.route("**/*",guard_navigation)
             try:
                 response=await page.goto(source,wait_until="domcontentloaded",timeout=timeout_ms)
                 if not response or response.status>=400:return evidence
                 await page.wait_for_timeout(650)
+                from site_audit_builder import dismiss_cookie
+                await dismiss_cookie(page)
                 candidates=page.locator("a[href]:visible")
                 target=engine.get("otaUrl") if is_ota else (engine.get("url") or "")
                 chosen=None
+                # A widget may already be visible in the official page or
+                # in an embedded frame. Recognise the actual search form,
+                # not the provider's brand name.
+                async def visible_booking_form(destination):
+                    for frame in destination.frames:
+                        try:
+                            info=await frame.evaluate(r"""() => {
+                              const visible=e=>e.getClientRects().length&&e.getBoundingClientRect().width>0;
+                              const fields=[...document.querySelectorAll('input,select,[role="combobox"],button')].filter(visible)
+                                .map(e=>[e.name,e.id,e.placeholder,e.getAttribute('aria-label'),e.innerText?.slice(0,80)].filter(Boolean).join(' ')).join(' ');
+                              const dates=/check.?in|arrival|arrivo/i.test(fields)&&/check.?out|departure|partenza/i.test(fields);
+                              const action=[...document.querySelectorAll('button,a,[role="button"],input[type="submit"]')].filter(visible)
+                                .some(e=>/verifica disponibilit|cerca disponibilit|check availability|search|cerca|prenota/i.test((e.innerText||e.value||'')+' '+(e.getAttribute('aria-label')||'')));
+                              return {dates,action};
+                            }""")
+                            if info.get("dates") and info.get("action"):
+                                return frame.url if _safe(frame.url) else destination.url
+                        except Exception:
+                            continue
+                    return ""
+                if not is_ota:
+                    widget=await visible_booking_form(page)
+                    if widget and not _is_ota((urlparse(widget).hostname or "").lower()):
+                        detected=detect_booking_engine(widget,"",widget)
+                        evidence.update(status="reached",resolvedUrl=detected.get("url") or widget,
+                            connectionType="widget di disponibilità incorporato",provider=detected.get("provider") or "")
+                        evidence["evidence"].append("Modulo pubblico di ricerca con arrivo e partenza rilevato sul sito.")
+                        return evidence
                 for i in range(min(await candidates.count(),220)):
                     a=candidates.nth(i)
                     href=await a.get_attribute("href") or ""
@@ -61,15 +108,45 @@ async def follow_booking_cta(site_url, engine, *, timeout_ms=18000):
                             and re.search(r"prenot|book|reserve",label,re.I)):
                             chosen=a
                             break
-                    elif "booking.bedzzle.com" in href or (
-                        target and urlparse(target).hostname and
-                        urlparse(target).hostname in href and
-                        re.search(r"prenot|book",label,re.I)):
+                    elif target and urlparse(target).hostname and (
+                        urlparse(urljoin(page.url,href)).hostname==urlparse(target).hostname
+                        and urlparse(urljoin(page.url,href)).path.rstrip("/")==urlparse(target).path.rstrip("/")):
                         chosen=a
-                        break
+                        if re.search(r"prenot|book|disponibilit|availability",label,re.I):
+                            break
+                if chosen is None and not is_ota:
+                    # No known domain required: prefer the public header CTA
+                    # with an explicit booking label, including JS buttons.
+                    controls=page.locator("a:visible,button:visible,[role='button']:visible")
+                    ranked=[]
+                    for i in range(min(await controls.count(),240)):
+                        item=controls.nth(i)
+                        try:
+                            info=await item.evaluate("""e=>({label:(e.getAttribute('aria-label')||e.innerText||e.getAttribute('title')||'').trim(),
+                              href:e.getAttribute('href')||'',inForm:!!e.closest('form'),
+                              header:!!e.closest('header,nav'),disabled:e.disabled||e.getAttribute('aria-disabled')==='true'})""")
+                            if info.get("disabled") or info.get("inForm"):
+                                continue
+                            label=re.sub(r"\s+"," ",info.get("label") or "").strip()
+                            if not re.fullmatch(r"(?:prenota(?: ora| adesso| il tuo soggiorno)?|book(?: now| your stay)?|reserve(?: now)?|verifica disponibilità|check availability|disponibilità)",label,re.I):
+                                continue
+                            href=info.get("href") or ""
+                            if href.lower().startswith(("mailto:","tel:","javascript:")):
+                                if not href.lower().startswith("javascript:"):
+                                    continue
+                            if href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+                                dest=urljoin(page.url,href)
+                                if not _safe(dest) or _is_ota((urlparse(dest).hostname or "").lower()):
+                                    continue
+                            ranked.append((int(bool(info.get("header"))),i,item))
+                        except Exception:
+                            continue
+                    if ranked:
+                        ranked.sort(key=lambda x:(-x[0],x[1]))
+                        chosen=ranked[0][2]
                 if chosen is None:
                     evidence["evidence"].append(
-                        "CTA osservata nell'audit DOM, ma non cliccabile con un collegamento univoco.")
+                        "Nessuna CTA pubblica Prenota o widget individuato con sufficiente evidenza.")
                     return evidence
                 original=page.url
                 before=set(context.pages)
@@ -80,8 +157,18 @@ async def follow_booking_cta(site_url, engine, *, timeout_ms=18000):
                 try:await destination.wait_for_load_state("domcontentloaded",timeout=5500)
                 except Exception:pass
                 final=destination.url
-                if not _safe(final) or final==original:
-                    evidence["evidence"].append("La CTA non ha mostrato una navigazione verificabile.")
+                if not _safe(final) or blocked_navigation:
+                    evidence["evidence"].append("La CTA non ha mostrato una navigazione consentita e verificabile.")
+                    return evidence
+                if final==original:
+                    widget=await visible_booking_form(destination)
+                    if widget and not _is_ota((urlparse(widget).hostname or "").lower()):
+                        detected=detect_booking_engine(widget,"",widget)
+                        evidence.update(status="reached",resolvedUrl=detected.get("url") or widget,
+                            connectionType="widget aperto dalla CTA Prenota",provider=detected.get("provider") or "")
+                        evidence["evidence"].append("CTA Prenota apre un modulo di disponibilità nella stessa pagina.")
+                        return evidence
+                    evidence["evidence"].append("La CTA non ha mostrato una navigazione o un widget verificabile.")
                     return evidence
                 final_host=(urlparse(final).hostname or "").lower().removeprefix("www.")
                 ota=_ota_name(final_host)
@@ -97,17 +184,23 @@ async def follow_booking_cta(site_url, engine, *, timeout_ms=18000):
                     return evidence
                 detected=detect_booking_engine(final,"",final)
                 if detected.get("status")!="provider_identified":
-                    evidence["evidence"].append(
-                        "CTA raggiunta, ma booking engine diretto non identificato.")
-                    return evidence
+                    widget=await visible_booking_form(destination)
+                    booking_path=bool(re.search(r"book(?:ing)?|prenot|reserv|availability|disponibil",urlparse(final).path,re.I))
+                    if not widget and not booking_path:
+                        evidence["evidence"].append("CTA raggiunta, ma nessun modulo o percorso di prenotazione osservabile.")
+                        return evidence
+                    final=widget or final
+                    if _is_ota((urlparse(final).hostname or "").lower()):
+                        return evidence
+                    evidence["evidence"].append("Percorso di prenotazione osservato; fornitore non riconosciuto. La ricerca commerciale resta possibile se consentita.")
                 evidence.update(status="reached",
-                    resolvedUrl=detected.get("url") or "",
+                    resolvedUrl=detected.get("url") or _public_url(final,final),
                     connectionType=("nuova scheda" if after else "stessa scheda")
                         +(" verso dominio esterno"
                           if urlparse(final).hostname!=urlparse(original).hostname else ""),
                     provider=detected.get("provider") or "")
                 evidence["evidence"].append(
-                    "CTA Prenota cliccata; booking engine del fornitore identificato.")
+                    "CTA Prenota cliccata; destinazione di prenotazione rilevata.")
             except Exception as exc:
                 evidence["status"]="error"
                 evidence["evidence"].append(
