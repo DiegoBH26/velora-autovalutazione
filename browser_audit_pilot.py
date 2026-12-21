@@ -12370,21 +12370,25 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             return await page.evaluate(r"""() => {
               const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
               const visible=e=>e&&e.getClientRects().length&&e.getBoundingClientRect().width>0;
-              const search=[...document.querySelectorAll('input,[role="searchbox"]')].find(e=>visible(e)&&/cerca tra le recensioni|search reviews/i.test((e.placeholder||'')+' '+(e.getAttribute('aria-label')||'')));
-              if(!search)return {found:false};
-              let panel=search.parentElement;
-              while(panel&&panel!==document.body){
-                if(/più pertinenti|most relevant|più recenti|newest|tutte le recen|all reviews/i.test(panel.innerText||'')&&panel.getBoundingClientRect().width>=220)break;
-                panel=panel.parentElement;
-              }
-              if(!panel||panel===document.body)return {found:false};
-              const r=panel.getBoundingClientRect();
-              const controls=[...panel.querySelectorAll('button,[role="combobox"],select,[role="button"]')].filter(visible);
-              return {found:true,x:r.left+r.width/2,controls:controls.map(e=>clean((e.innerText||'')+' '+(e.getAttribute('aria-label')||''))).filter(Boolean).slice(0,30)};
+              const searchRx=/cerca (?:tra |nelle )?(?:le )?recensioni|search (?:the )?reviews|search in reviews/i;
+              const sortRx=/pi[uù] pertinent|most relevant|pi[uù] recent|newest|most recent/i;
+              const sourceRx=/tutte le recen|all reviews|recensioni (?:di |su )?google|google reviews/i;
+              const summaryRx=/riepilogo delle recensioni google|google review summary/i;
+              const label=e=>clean((e.innerText||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('placeholder')||'')+' '+(e.getAttribute('title')||''));
+              const controls=[...document.querySelectorAll('button,[role="combobox"],select,[role="button"],input,[role="searchbox"],[contenteditable="true"]')].filter(visible);
+              const search=controls.find(e=>searchRx.test(label(e)));
+              const sort=controls.find(e=>sortRx.test(label(e))&&label(e).length<120);
+              const source=controls.find(e=>sourceRx.test(label(e))&&label(e).length<120);
+              const summary=[...document.querySelectorAll('h2,h3,[role="heading"],div,span')].find(e=>visible(e)&&e.children.length<=1&&summaryRx.test(clean(e.innerText||e.textContent))&&clean(e.innerText||e.textContent).length<90);
+              const found=Boolean((search&&sort)||(search&&source)||(sort&&source)||(summary&&search)||(summary&&sort));
+              return {found,search:search?label(search):'',sort:sort?label(sort):'',source:source?label(source):'',summary:!!summary,controls:controls.map(label).filter(t=>t&&t.length<120).slice(0,45)};
             }""")
-        try:
+        hotel_detection_log=[]
+        async def configure_hotel_review_panel():
+            nonlocal hotel_panel,source_filter,sort_filter
             hotel_info=await hotel_review_controls()
-            hotel_panel=bool(hotel_info.get("found"))
+            hotel_detection_log.append(hotel_info)
+            hotel_panel=bool(hotel_info.get("found")) or hotel_panel
             if hotel_panel:
                 # The review source selector is a filter, not an expand-list
                 # button. Select Google only if that explicit option is offered.
@@ -12430,13 +12434,17 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         await page.keyboard.press("Escape")
                     break
                 await page.wait_for_timeout(1000)
+        try:
+            await configure_hotel_review_panel()
         except Exception as exc:
             print("Google hotel review controls: "+type(exc).__name__,flush=True)
 
         # Read the aggregate beside the Google review summary, as opposed
         # to a generic star widget elsewhere on the hotel overview.
         overview_rating=rating
-        try:
+        rating_source="header non confermato"
+        async def read_google_review_summary():
+            nonlocal rating,review_count,rating_source
             summary_meta=await page.evaluate(r"""() => {
               const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
               const headings=[...document.querySelectorAll('h1,h2,h3,h4,[role="heading"],div,span')].filter(e=>e.getClientRects().length&&e.children.length<=1&&/^(?:riepilogo delle recensioni google|google review summary)$/i.test(clean(e.innerText||e.textContent)));
@@ -12448,6 +12456,12 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                   const countLine=lines.find(s=>/^[\d.,\s]+\s+(?:recensioni|reviews)$/i.test(s));
                   const score=lines.find(s=>/^[1-5][.,]\d{1,2}$/.test(s));
                   if(countLine&&score)return {rating:Number(score.replace(',','.')),count:Number(countLine.replace(/\D/g,'')),source:'Google review summary'};
+                  // Some hotel summaries render score/count as separate leaf
+                  // elements even when innerText puts them on the same line.
+                  const leaves=[...p.querySelectorAll('div,span,button')].filter(e=>e.getClientRects().length&&e.children.length===0).map(e=>clean(e.innerText||e.textContent));
+                  const counts=[...new Set(leaves.filter(s=>/^[\d.,\s]+\s+(?:recensioni|reviews)$/i.test(s)))];
+                  const scores=[...new Set(leaves.filter(s=>/^[1-5][.,]\d{1,2}$/.test(s)))];
+                  if(counts.length===1&&scores.length===1)return {rating:Number(scores[0].replace(',','.')),count:Number(counts[0].replace(/\D/g,'')),source:'Google review summary'};
                 }
               }
               return null;
@@ -12455,6 +12469,9 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             if summary_meta and 0<summary_meta.get("rating",0)<=5 and summary_meta.get("count",0)>0:
                 rating=summary_meta["rating"]
                 review_count=summary_meta["count"]
+                rating_source="riepilogo recensioni Google"
+        try:
+            await read_google_review_summary()
         except Exception:
             pass
 
@@ -12527,8 +12544,16 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         await page.go_back(wait_until="domcontentloaded",timeout=12000)
                         continue
                     feed=await locate_google_review_feed()
-                    if feed.get("found") or feed.get("cards",0)>5:
-                        return selector
+                    # A scrollable five-card preview is NOT proof that the
+                    # complete list has opened. Wait for the hotel controls.
+                    for _ in range(4):
+                        info=await hotel_review_controls()
+                        if info.get("found") or (await locate_google_review_feed()).get("cards",0)>5:
+                            return selector
+                        await page.wait_for_timeout(800)
+                    # The action was attempted; caller will re-check controls
+                    # and can try explicit pagination at the actual bottom.
+                    return selector
                 except Exception:
                     continue
             return ""
@@ -12569,6 +12594,9 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 const starNode=card.querySelector(starSelector);
                 const scoreLine=String(card.innerText||'').split(/\n+/).map(clean).find(s=>/^[1-5](?:[.,]\d)?\s*\/\s*5\b/.test(s))||'';
                 const starMatch=(clean(starNode?.getAttribute('aria-label'))||scoreLine).match(/([1-5](?:[.,]\d)?)/);
+                const sourceHeader=String(card.innerText||'').split(/\n+/).map(clean).slice(0,10).join(' ');
+                const externalLink=[...card.querySelectorAll('a[href]')].some(a=>/continua a leggere su|read more on|continue reading on/i.test(clean(a.innerText||a.getAttribute('aria-label')))&&/booking|tripadvisor|expedia|agoda|hotels\.com/i.test((a.href||'')+' '+(a.innerText||'')));
+                if(externalLink||/\b(?:su|on|from)\s+(?:booking(?:\.com)?|tripadvisor|expedia|agoda|hotels\.com)\b/i.test(sourceHeader)){otherSource++;continue;}
                 if(hotelPanel&&!googleSelected){
                   // The hotel feed can mix OTA reviews with Google comments.
                   // Never count an OTA review twice in Google and Booking.
@@ -12600,17 +12628,59 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             except Exception as exc:
                 return {"rows":[],"error":type(exc).__name__}
 
+        async def advance_google_review_page():
+            """Only explicit visible load-more/next controls inside this place's review panel."""
+            feed=page.locator("[data-velora-review-feed='1']")
+            if not await feed.count():
+                return ""
+            for selector in ("button","[role='button']","a","[role='link']"):
+                controls=feed.locator(selector)
+                for idx in range(min(await controls.count(),350)):
+                    item=controls.nth(idx)
+                    try:
+                        label=await item.evaluate("""e=>[e.innerText,e.getAttribute('aria-label'),e.getAttribute('title')].filter(Boolean).map(s=>s.trim()).join(' | ')""",timeout=350)
+                        if not any(re.fullmatch(r"(?:altre recensioni|mostra altre recensioni|carica altre recensioni|visualizza altre recensioni|leggi altre recensioni|more reviews|show more reviews|load more reviews|see more reviews|pagina successiva|next page|successiva|next)",part.strip(),re.I) for part in label.split("|")):
+                            continue
+                        if not await item.is_visible(timeout=150) or not await item.is_enabled(timeout=150):
+                            continue
+                        href=await item.get_attribute("href")
+                        if href and not href.startswith("#"):
+                            target=urlparse(urljoin(page.url,href))
+                            host=(target.hostname or "").lower()
+                            if not (host=="google.com" or host.endswith(".google.com")) or "/maps/" not in target.path:
+                                continue
+                        original=urlparse(page.url)
+                        await item.click(timeout=1800)
+                        await page.wait_for_timeout(1800)
+                        current=urlparse(page.url)
+                        host=(current.hostname or "").lower()
+                        if not (host=="google.com" or host.endswith(".google.com")) or "/maps/" not in current.path:
+                            await page.go_back(wait_until="domcontentloaded",timeout=12000)
+                            return ""
+                        if original.path.split("/data=")[0]!=current.path.split("/data=")[0]:
+                            titles=await page.locator("h1").all_text_contents()
+                            if not any(specialist_booking_name_matches(name,t,city) for t in titles if t.strip()):
+                                await page.go_back(wait_until="domcontentloaded",timeout=12000)
+                                return ""
+                        return label[:120]
+                    except Exception:
+                        continue
+            return ""
+
         collected_reviews={}
         extraction_diagnostics=[]
         scroll_diagnostics=[]
         full_panel_retry=False
+        pagination_attempts=0
         try:
             initial_feed=await locate_google_review_feed()
             if initial_feed.get("cards",0)<=5 and not hotel_panel:
                 selected=await open_google_full_reviews()
                 if selected:
-                    review_open_evidence+=" · pannello completo: "+selected
+                    review_open_evidence+=" · apertura elenco tentata: "+selected
                     opened=True
+                    await configure_hotel_review_panel()
+                    await read_google_review_summary()
             scroll_diagnostics.append(await locate_google_review_feed())
         except Exception as exc:
             scroll_diagnostics.append({"error":type(exc).__name__})
@@ -12658,6 +12728,17 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     if selected:
                         review_open_evidence+=" · recupero elenco: "+selected
                         opened=True
+                        await configure_hotel_review_panel()
+                        await read_google_review_summary()
+                        stagnant=0
+                        continue
+                if stagnant>=2 and feed.get("found") and feed.get("top",0)+feed.get("height",0)>=feed.get("total",0)-30 and pagination_attempts<3:
+                    pagination_attempts+=1
+                    selected=await advance_google_review_page()
+                    if selected:
+                        review_open_evidence+=" · avanzamento esplicito: "+selected
+                        await configure_hotel_review_panel()
+                        await read_google_review_summary()
                         stagnant=0
                         continue
                 if (stagnant>=4 and count>=100) or stagnant>=7 or len(collected_reviews)>=100:
@@ -12743,6 +12824,10 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
         except Exception:
             pass
 
+        try:
+            await read_google_review_summary()
+        except Exception:
+            pass
         final_extract=await read_visible_google_reviews()
         for row in final_extract.get("rows") or []:
             key=str(row.get("id") or "").strip() or re.sub(r"\s+"," ",str(row.get("text") or "")).strip().casefold()
@@ -12816,6 +12901,9 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
             "reviewSourceFilter":source_filter,
             "reviewSort":sort_filter,
             "overviewRating":overview_rating,
+            "ratingSource":rating_source,
+            "hotelDetectionDiagnostics":hotel_detection_log,
+            "paginationAttempts":pagination_attempts,
             "scrollDiagnostics":scroll_diagnostics,
             "extractionDiagnostics":extraction_diagnostics,
             "diagnosticScreenshot":screenshot_path,
@@ -12827,7 +12915,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 f"campione testuale analizzato {len(reviews)}. "
                 f"Copertura: {round(100*review_ratio,1) if review_ratio is not None else 'non calcolabile'}%; "
                 f"qualità campione: {sample_quality}; scorrimenti: {scroll_passes}. "
-                f"Layout hotel: {hotel_panel}; filtro fonte: {source_filter}; ordine: {sort_filter}. "
+                f"Layout hotel: {hotel_panel}; filtro fonte: {source_filter}; ordine: {sort_filter}; fonte rating: {rating_source}; tentativi pagina successiva: {pagination_attempts}. "
                 f"Elementi DOM: {final_extract.get('rawNodes','n.d.')}; schede candidate: {final_extract.get('uniqueCards','n.d.')}; testi leggibili finali: {len(final_extract.get('rows') or [])}; senza testo: {final_extract.get('ratingOnly','n.d.')}; fonte non Google/non verificata: {final_extract.get('otherSource','n.d.')}. "
                 f"Pannello: {review_open_evidence or 'non confermato'}. "
                 + ("Screenshot diagnostico locale: "+screenshot_path+". " if screenshot_path else "")
