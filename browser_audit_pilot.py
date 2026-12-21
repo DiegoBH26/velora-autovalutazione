@@ -11780,11 +11780,23 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
             # Un tema conta al massimo una volta per recensione. Sentiment ed esempio
             # vengono calcolati sul contesto vicino alla parola-tema, non sull'intera
             # recensione. Se nello stesso tema compare una critica esplicita, prevale.
-            sentiments=[
-                "negative" if explicit_neg and _review_norm(context) in explicit_neg else
-                "positive" if explicit_pos and _review_norm(context) in explicit_pos else
-                _local_review_sentiment(context,star) for context in matched_contexts
-            ]
+            sentiments=[]
+            for context in matched_contexts:
+                norm_context=_review_norm(context)
+                in_neg=bool(explicit_neg and norm_context in explicit_neg)
+                in_pos=bool(explicit_pos and norm_context in explicit_pos)
+                if in_neg or in_pos:
+                    # Even a negative Booking field can start with a compliment.
+                    # Never label a clearly positive clause as a criticism solely
+                    # because of its field; explicit cues precede field polarity.
+                    local=_local_review_sentiment(context,None)
+                    sentiments.append(local if local!="neutral" else
+                                      "negative" if in_neg and not in_pos else
+                                      "positive" if in_pos and not in_neg else "neutral")
+                else:
+                    # Booking's individual score alone cannot prove that a
+                    # particular service was praised or criticised.
+                    sentiments.append(_local_review_sentiment(context,None if review.get("source")=="booking" else star))
             if "negative" in sentiments:
                 sentiment="negative"
                 chosen=matched_contexts[sentiments.index("negative")]
@@ -12014,7 +12026,7 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
         # The review pane may paginate or virtualize cards. Keep each unique text,
         # not just the final DOM; never use the surrounding hotel marketing copy.
         stagnant=0
-        for _ in range(14):
+        for _ in range(20):
             if not _plausible_ota_listing_url("booking",page.url):
                 break
             rows=await page.evaluate(r"""() => {
@@ -12029,10 +12041,14 @@ async def booking_reputation_observation(context, profile: dict, data: dict, rob
                 const score=read("[data-testid='review-score'],[data-testid='review-score-component'],.bui-review-score__badge");
                 const m=score.match(/\d{1,2}(?:[.,]\d+)?/);
                 const n=m?Number(m[0].replace(',','.')):null;
-                const body=[positive,negative].filter(Boolean).join(' — ')||fallback;
-                return {id:c.getAttribute('data-review-id')||'',positive,negative,
-                  text:body||title,stars:n!==null&&n>0&&n<=10?n/2:null};
-              }).filter(r=>r.text&&r.text.length>=8).slice(0,100);
+                const noComment=/^(?:l['’]ospite non ha lasciato (?:un |alcun )?commento|l['’]ospite non ha lasciato commenti|the guest (?:did not|has not) leave a comment|no comment|nessun commento|nessuna osservazione|nothing|nothing to complain about|nulla|niente|niente da segnalare|nessuna|nessuno|n\/a|[-–—.]+)[.! ]*$/i;
+                const p=noComment.test(positive)?'':positive;
+                const q=noComment.test(negative)?'':negative;
+                const body=[p,q].filter(Boolean).join(' — ')||(!noComment.test(fallback)?fallback:'');
+                return {id:c.getAttribute('data-review-id')||'',positive:p,negative:q,source:'booking',
+                  text:body,stars:n!==null&&n>0&&n<=10?n/2:null};
+              }).filter(r=>r.text&&r.text.length>=8&&!noCommentPlaceholder(r.text)).slice(0,100);
+              function noCommentPlaceholder(text){return /(?:ospite non ha lasciato (?:un |alcun )?commento|guest (?:did not|has not) leave a comment)/i.test(text);}
             }""")
             before=len(samples)
             for row in rows:
@@ -12389,7 +12405,12 @@ async def google_reputation_observation(context, data: dict) -> dict:
                     await page.wait_for_timeout(1700)
                     # Only accept a panel in the already verified Google Maps
                     # place. Do not follow third-party hotel review links.
-                    if "/maps/" not in page.url or not (urlparse(page.url).hostname or "").endswith("google.com"):
+                    host=(urlparse(page.url).hostname or "").lower()
+                    if "/maps/" not in page.url or not (host=="google.com" or host.endswith(".google.com")):
+                        await page.go_back(wait_until="domcontentloaded",timeout=12000)
+                        continue
+                    live_titles=await page.locator("h1").all_text_contents()
+                    if live_titles and not any(specialist_booking_name_matches(name,t,city) for t in live_titles if t.strip()):
                         await page.go_back(wait_until="domcontentloaded",timeout=12000)
                         continue
                     feed=await locate_google_review_feed()
