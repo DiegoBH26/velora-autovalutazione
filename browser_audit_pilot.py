@@ -12976,10 +12976,10 @@ async def frontend_photo_audit(context, data: dict, robots: dict) -> dict:
     """Audit fotografico frontend multi-pagina: img, lazy-load e background CSS pubblici."""
     source=((data.get("sources") or {}).get("sito") or {}).get("url","")
     if not source:
-        return {"status":"source_missing","score":0,"evidence":"Sito ufficiale non disponibile."}
+        return {"status":"source_missing","evidence":"Sito ufficiale non disponibile."}
     permission=await asyncio.to_thread(allowed_by_robots,source,robots)
     if permission is not True:
-        return {"status":"robots_denied","score":0,"evidence":"Sito ufficiale non analizzato per immagini: robots.txt non consente o non chiarisce l'accesso."}
+        return {"status":"robots_denied","evidence":"Sito ufficiale non analizzato per immagini: robots.txt non consente o non chiarisce l'accesso."}
 
     base_host=(urlparse(source).hostname or "").lower().removeprefix("www.")
     page=await context.new_page()
@@ -12988,9 +12988,15 @@ async def frontend_photo_audit(context, data: dict, robots: dict) -> dict:
         seen_pages=set()
         collected=[]
         page_summaries=[]
+        skipped_pages=[]
 
         async def inspect_page(target: str):
             response=await page.goto(target,wait_until="domcontentloaded",timeout=25000)
+            if response is not None and response.status>=400:
+                raise ValueError("HTTP "+str(response.status))
+            final_host=(urlparse(page.url).hostname or "").lower().removeprefix("www.")
+            if final_host!=base_host or await asyncio.to_thread(allowed_by_robots,page.url,robots) is not True:
+                raise ValueError("Destinazione non consentita o non appartenente al sito ufficiale")
             await dismiss_cookie(page)
             # Stimola lazy-loading con scroll progressivo.
             try:
@@ -13063,9 +13069,13 @@ async def frontend_photo_audit(context, data: dict, robots: dict) -> dict:
             if norm in seen_pages:
                 continue
             seen_pages.add(norm)
+            if await asyncio.to_thread(allowed_by_robots,norm,robots) is not True:
+                skipped_pages.append({"url":norm,"reason":"robots_denied_or_unverified"})
+                continue
             try:
                 response,payload=await inspect_page(norm)
-            except Exception:
+            except Exception as exc:
+                skipped_pages.append({"url":norm,"reason":type(exc).__name__})
                 continue
             page_title=str(payload.get("title") or "")[:180]
             page_summaries.append({"url":page.url,"title":page_title,"status":getattr(response,"status",None)})
@@ -13095,6 +13105,10 @@ async def frontend_photo_audit(context, data: dict, robots: dict) -> dict:
                 if href not in pages and href not in seen_pages:
                     pages.append(href)
 
+        if not page_summaries:
+            return {"status":"not_verified","source":"Sito ufficiale","url":source,
+                    "pagesSampled":0,"skippedPages":skipped_pages,
+                    "evidence":"Nessuna pagina fotografica accessibile e verificata. Indice non attribuito."}
         unique={}
         for item in collected:
             src=str(item.get("src") or "")
@@ -13198,8 +13212,8 @@ async def frontend_photo_audit(context, data: dict, robots: dict) -> dict:
 
         return {
             "status":"sampled" if total else "no_images_isolated",
-            "source":"Sito ufficiale","url":source,"score":score,
-            "pagesSampled":len(page_summaries),"imageCount":total,
+            "source":"Sito ufficiale","url":source,"score":score if total else None,
+            "pagesSampled":len(page_summaries),"imageCount":total,"skippedPages":skipped_pages,
             "knownDimensionCount":len(dimension_known),"highResolutionCount":len(highres),"altTextCount":len(alt_ok),
             "categoryCounts":category_counts,
             "components":{
@@ -13219,7 +13233,7 @@ async def frontend_photo_audit(context, data: dict, robots: dict) -> dict:
             )[:900],
         }
     except Exception as exc:
-        return {"status":"error","score":0,"evidence":f"Audit fotografico non completato: {type(exc).__name__}: {str(exc)[:180]}"}
+        return {"status":"error","evidence":f"Audit fotografico non completato: {type(exc).__name__}: {str(exc)[:180]}"}
     finally:
         try:
             await page.close()
