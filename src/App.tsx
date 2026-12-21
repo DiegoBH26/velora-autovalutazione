@@ -3985,7 +3985,7 @@ function verifiedRatingChannels(result: BrowserPilotResult | null | undefined): 
   if (!result) return [];
   const values:VerifiedRatingChannel[]=[];
   const google=result.reputation;
-  if(google?.status==="sampled" && Number.isFinite(google.rating) && Number(google.rating)>0 && Number(google.rating)<=5) {
+  if(google && ["sampled","listing_found_no_reviews"].includes(google.status) && Number.isFinite(google.rating) && Number(google.rating)>0 && Number(google.rating)<=5) {
     values.push({id:"google",label:"Google",raw:Number(google.rating),scale:5,
       normalized:Number(google.rating),reviewCount:google.reviewCount??null});
   }
@@ -12781,7 +12781,7 @@ export default function App({ consultantName = "" }: { consultantName?: string }
           </div>
           <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-5">
             {[
-              ["Rating ponderato /10",averageRating===null?"n.d.":averageRating.toFixed(2)],
+              ["Rating medio ponderato /10",averageRating===null?"n.d.":averageRating.toFixed(2)],
               ["Recensioni pubblicate",reviewTotal??"n.d."],
               ["Campione testuale",reviewSampleTotal],
               ["Forze ricorrenti",reputationStrengths.length],
