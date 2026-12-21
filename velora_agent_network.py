@@ -550,23 +550,6 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
         profile = property_file.parent / "chrome-photos"
         picture_data={**data,"sources":{**(data.get("sources") or {}),
             "sito":{"label":"Sito ufficiale","url":site}}}
-        if not int(direct_stays.get("searchedTotal") or 0):
-            # Quando il booking engine non ha ancora prodotto UNA ricerca,
-            # non aprire le pagine camere in un secondo Chrome visibile.
-            photos={"status":"deferred_until_direct_search",
-                    "evidence":["Audit fotografico rinviato: prima Leonardo deve "+
-                                "aprire Prenota, selezionare date e cercare camere."]}
-        else:
-            try:
-                async with async_playwright() as playwright:
-                    context=await pilot._launch_velora_context(playwright,profile,picture_data,"foto sito diretto",ghost)
-                    try:
-                        photos=await pilot.frontend_photo_audit(context,picture_data,{})
-                    finally:
-                        await context.close()
-            except Exception as exc:
-                photos={"status":"not_verified",
-                        "evidence":["Audit fotografico non concluso: "+type(exc).__name__]}
         # Segue davvero la CTA di prenotazione per catturare la scheda/dominio
         # finale e l'eventuale parametro pubblico Bedzzle della struttura.
         try:
@@ -617,7 +600,19 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
                 pass
         # Un sito senza CTA nella discovery veloce può comunque avere un
         # engine rilevato dal successivo audit; tenta SOLO in questo caso.
-        if not booking_url:
+        # A failed preflight URL can differ from the actual CTA destination.
+        # Retry only on a newly verified direct engine, never on a blocked OTA
+        # and never on the identical failed calendar.
+        audited_engine=audit.get("bookingEngine") or {}
+        audited_url=str(audited_engine.get("url") or "")
+        retry_verified_engine=bool(
+            not int(direct_stays.get("searchedTotal") or 0)
+            and audited_engine.get("status")=="provider_identified"
+            and audited_url and audited_url!=booking_url
+            and direct_stays.get("status") not in {"robots_unverified","access_blocked"}
+        )
+        if not booking_url or retry_verified_engine:
+            prior_direct=direct_stays
             # Keep all OTA redirect destinations outside the price-search
             # pipeline: they can be checked by Minerva, never as direct rates.
             booking_url=("" if (audit.get("bookingEngine") or {}).get("status")=="ota_redirect"
@@ -628,6 +623,9 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
                         booking_url,direct_windows,limit=len(direct_windows) or 1,
                         ghost=ghost,site_url=site,debug_dir=output.parent)
                     direct_stays["executionPriority"]="fallback_after_site_audit"
+                    if retry_verified_engine:
+                        direct_stays["evidence"]=["Prima destinazione: "+str(prior_direct.get("status") or "non verificata")]+(direct_stays.get("evidence") or [])
+                        direct_stays["previousAttempt"]={"status":prior_direct.get("status"),"evidence":(prior_direct.get("evidence") or [])[:12]}
                 except Exception as exc:
                     direct_stays={"status":"error","samples":[],"verifiedQuotes":[],
                                   "observedRoomPrices":[],"searchedTotal":0,
@@ -657,6 +655,23 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
                 "url":booking_url,"mode":"link dal sito",
                 "evidence":"Link Prenota identificato sulla homepage prima dell'audit completo.",
             }
+        if not int(direct_stays.get("searchedTotal") or 0):
+            # Quando il booking engine non ha ancora prodotto UNA ricerca,
+            # non aprire le pagine camere in un secondo Chrome visibile.
+            photos={"status":"deferred_until_direct_search",
+                    "evidence":["Audit fotografico rinviato: prima Leonardo deve "+
+                                "aprire Prenota, selezionare date e cercare camere."]}
+        else:
+            try:
+                async with async_playwright() as playwright:
+                    context=await pilot._launch_velora_context(playwright,profile,picture_data,"foto sito diretto",ghost)
+                    try:
+                        photos=await pilot.frontend_photo_audit(context,picture_data,{})
+                    finally:
+                        await context.close()
+            except Exception as exc:
+                photos={"status":"not_verified",
+                        "evidence":["Audit fotografico non concluso: "+type(exc).__name__]}
         # L'esito della vera ricerca commerciale prevale sulla sola ispezione
         # preliminare del motore fatta in una sessione separata.
         searched=int(direct_stays.get("searchedTotal") or 0)
