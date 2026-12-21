@@ -444,6 +444,14 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
                 "evidence": verified_rating.get("evidence", "")+
                     "; identità OTA verificata dallo specialista.",
             }
+        if agent=="booking" and result.get("bookingReputation"):
+            # Never keep text from a quarantined or unverified listing.
+            booking_rep=result["bookingReputation"]
+            if booking_rep.get("status")=="sampled" and not any(
+                o.get("sourceIdentityVerified") is True
+                and not o.get("identityQuarantined") and not o.get("identityUnverified")
+                for o in observations):
+                result["bookingReputation"]={"source":"Booking.com","status":"identity_unverified","sampleSize":0}
         result["sharedKnowledge"] = {
             "sourceAgent": agent, "propertyId": data["id"],
             "observedAt": _now(), "listingIdentityQuarantined": False,
@@ -724,6 +732,10 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
                 ota_profiles = {}
                 for channel in ("booking", "agoda", "airbnb"):
                     cached=(peer_evidence.get(channel) or {}).get("rating") or {}
+                    # Minerva owns Booking: never open Booking in Ipazia's browser.
+                    if channel=="booking" and not (cached.get("status")=="sampled" and cached.get("rating") is not None):
+                        ota_profiles[channel]={"status":"awaiting_minerva","evidence":"Recensioni Booking in attesa di Minerva; nessuna seconda navigazione."}
+                        continue
                     if cached.get("status")=="sampled" and cached.get("rating") is not None:
                         ota_profiles[channel]={**cached,"evidence":str(cached.get("evidence") or "")+
                             " · Condiviso dall'agente OTA; nessuna seconda navigazione."}
@@ -742,7 +754,7 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
             finally:
                 await context.close()
         result = _safe_result({
-            "schema": NETWORK_SCHEMA, "reputation": google,"otaReviewProfiles": ota_profiles,
+            "schema": NETWORK_SCHEMA, "propertyName":data.get("name",""), "reputation": google,"otaReviewProfiles": ota_profiles,
             "otaProfiles": {channel:profile for channel,profile in ota_profiles.items()
                 if profile.get("status")=="sampled" and (
                     (peer_evidence.get(channel) or {}).get("rating")
