@@ -157,7 +157,7 @@ async def follow_booking_cta(site_url, engine, *, timeout_ms=18000):
                 try:await destination.wait_for_load_state("domcontentloaded",timeout=5500)
                 except Exception:pass
                 final=destination.url
-                if not _safe(final) or blocked_navigation:
+                if not _safe(final) or await asyncio.to_thread(robots_allowed,final,robot_cache) is not True:
                     evidence["evidence"].append("La CTA non ha mostrato una navigazione consentita e verificabile.")
                     return evidence
                 if final==original:
@@ -231,9 +231,10 @@ async def inspect_direct_booking(site_url, engine, *, timeout_ms=18000):
         base["status"]="invalid_url"
         base["evidence"].append("URL booking engine non pubblico o non sicuro.")
         return base
-    if robots_allowed(url, {}) is False:
-        base["status"]="robots_denied"
-        base["evidence"].append("Verifica non eseguita: robots.txt non permette la navigazione automatica.")
+    permission=await asyncio.to_thread(robots_allowed,url,{})
+    if permission is not True:
+        base["status"]="robots_denied" if permission is False else "robots_unverified"
+        base["evidence"].append("Verifica non eseguita: accesso robots.txt non consentito o non verificabile.")
         return base
     async with async_playwright() as pw:
         browser=await pw.chromium.launch(channel="chrome", headless=True)
