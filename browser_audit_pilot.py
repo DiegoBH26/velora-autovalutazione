@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 from difflib import SequenceMatcher
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse, unquote
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse, unquote, urljoin
 from urllib.robotparser import RobotFileParser
 
 from curl_cffi import requests
@@ -12404,12 +12404,28 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         for idx in range(min(await opts.count(),20)):
                             item=opts.nth(idx)
                             label=(await item.inner_text(timeout=500)).strip()
-                            if await item.is_visible(timeout=150) and re.fullmatch(r"(?:recensioni (?:di |su )?google|google(?: reviews)?|solo google|google only)(?:\s*\(\d+\))?",label,re.I):
+                            if await item.is_visible(timeout=150) and re.fullmatch(r"(?:recensioni (?:di |su )?google|google(?: reviews)?|solo google|google only)(?:\s*\([\d.,]+\))?",label,re.I):
                                 await item.click(timeout=1400)
                                 source_filter="Google"
                                 break
                         if source_filter=="Google":
                             break
+                    if source_filter!="Google":
+                        # Custom Google dropdowns may expose plain text options
+                        # without the ARIA role used by the normal Maps layout.
+                        labels=page.get_by_text(re.compile(r"^(?:Recensioni (?:di |su )?Google|Google(?: reviews)?|Solo Google)(?:\s*\([\d.,]+\))?$",re.I))
+                        for idx in range(min(await labels.count(),12)):
+                            item=labels.nth(idx)
+                            try:
+                                if not await item.is_visible(timeout=150):
+                                    continue
+                                await item.click(timeout=1000)
+                                info=await hotel_review_controls()
+                                if re.search(r"google",info.get("source",""),re.I) and not re.search(r"tutte|all reviews",info.get("source",""),re.I):
+                                    source_filter="Google"
+                                    break
+                            except Exception:
+                                continue
                     if source_filter!="Google":
                         await page.keyboard.press("Escape")
                     break
@@ -12434,6 +12450,10 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         await page.keyboard.press("Escape")
                     break
                 await page.wait_for_timeout(1000)
+                final_controls=await hotel_review_controls()
+                hotel_detection_log.append(final_controls)
+                if source_filter=="Google" and not re.search(r"google",final_controls.get("source",""),re.I):
+                    source_filter="Google non confermato"
         try:
             await configure_hotel_review_panel()
         except Exception as exc:
@@ -12728,7 +12748,11 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     if selected:
                         review_open_evidence+=" · recupero elenco: "+selected
                         opened=True
+                        was_hotel_panel=hotel_panel
                         await configure_hotel_review_panel()
+                        if hotel_panel and not was_hotel_panel:
+                            collected_reviews.clear()
+                            previous_card_count=0
                         await read_google_review_summary()
                         stagnant=0
                         continue
@@ -12737,7 +12761,11 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     selected=await advance_google_review_page()
                     if selected:
                         review_open_evidence+=" · avanzamento esplicito: "+selected
+                        was_hotel_panel=hotel_panel
                         await configure_hotel_review_panel()
+                        if hotel_panel and not was_hotel_panel:
+                            collected_reviews.clear()
+                            previous_card_count=0
                         await read_google_review_summary()
                         stagnant=0
                         continue
@@ -12813,11 +12841,12 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
 
         # Espandi il testo delle recensioni visibili.
         try:
-            more=page.locator("button:has-text('Altro'), button:has-text('More')")
+            more=page.locator("[data-review-id] button:has-text('Altro'),[data-review-id] button:has-text('More'),button[jsaction*='review.expand']")
             for idx in range(min(await more.count(),35)):
                 item=more.nth(idx)
                 try:
-                    if await item.is_visible(timeout=120):
+                    in_view=await item.evaluate("""e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=100&&r.bottom<=innerHeight-8&&r.left>=0&&r.right<=innerWidth;}""",timeout=300)
+                    if in_view and await item.is_visible(timeout=120):
                         await item.click(timeout=600)
                 except Exception:
                     pass
