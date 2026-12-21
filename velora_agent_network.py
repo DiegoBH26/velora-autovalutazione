@@ -504,6 +504,23 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
         except Exception as exc:
             preflight_engine={"status":"error","url":"","provider":"",
                               "evidence":["Discovery Prenota: "+type(exc).__name__]}
+        # Follow a public booking CTA or widget before pricing, even when
+        # its provider is unknown. A known provider is metadata, not a gate.
+        preflight_cta={}
+        if preflight_engine.get("status") not in {"provider_identified","ota_redirect"}:
+            try:
+                preflight_cta=await follow_booking_cta(site,preflight_engine)
+                if preflight_cta.get("status")=="reached" and preflight_cta.get("resolvedUrl"):
+                    preflight_engine.update(status="provider_identified" if preflight_cta.get("provider") else "provider_unknown",
+                        provider=preflight_cta.get("provider") or "",url=preflight_cta["resolvedUrl"],
+                        mode=preflight_cta.get("connectionType") or "CTA Prenota")
+                    preflight_engine.setdefault("evidence",[]).extend(preflight_cta.get("evidence") or [])
+                elif preflight_cta.get("status")=="ota_redirect_verified":
+                    preflight_engine.update(status="ota_redirect",url="",provider="",
+                        otaName=preflight_cta.get("otaName") or "",otaUrl=preflight_cta.get("resolvedUrl") or "",
+                        otaSourcePage=site)
+            except Exception as exc:
+                preflight_engine.setdefault("evidence",[]).append("CTA generica: "+type(exc).__name__)
         booking_url=preflight_engine.get("url") or ""
         direct_stays={"status":"not_checked","samples":[],"verifiedQuotes":[],
                       "observedRoomPrices":[],"searchedTotal":0,"evidence":[]}
@@ -553,7 +570,7 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
         # Segue davvero la CTA di prenotazione per catturare la scheda/dominio
         # finale e l'eventuale parametro pubblico Bedzzle della struttura.
         try:
-            cta_verification=await follow_booking_cta(site,audit.get("bookingEngine") or {})
+            cta_verification=preflight_cta if preflight_cta.get("status") in {"reached","ota_redirect_verified"} else await follow_booking_cta(site,audit.get("bookingEngine") or {})
         except Exception as exc:
             cta_verification={"status":"error","evidence":[type(exc).__name__]}
         if cta_verification.get("status")=="ota_redirect_verified":
@@ -572,7 +589,10 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
             from booking_engine import detect_booking_engine
             discovered=detect_booking_engine(
                 cta_verification["resolvedUrl"],"",cta_verification["resolvedUrl"])
-            if discovered.get("status")=="provider_identified":
+            if discovered.get("status")!="provider_identified":
+                discovered={"status":"provider_unknown","provider":"",
+                            "url":cta_verification["resolvedUrl"]}
+            if discovered.get("url"):
                 discovered["mode"]=cta_verification.get("connectionType") or "link dal sito"
                 discovered["evidence"]=" ".join(cta_verification.get("evidence") or [])[:500]
                 audit["bookingEngine"]=discovered
@@ -607,7 +627,7 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
         audited_url=str(audited_engine.get("url") or "")
         retry_verified_engine=bool(
             not int(direct_stays.get("searchedTotal") or 0)
-            and audited_engine.get("status")=="provider_identified"
+            and audited_engine.get("status") in {"provider_identified","provider_unknown"}
             and audited_url and audited_url!=booking_url
             and direct_stays.get("status") not in {"robots_unverified","access_blocked"}
         )
@@ -648,7 +668,7 @@ async def execute(agent: str, data: dict, property_file: Path, output: Path,
                 else:
                     direct_stays.setdefault("evidence",[]).append(
                         "Non è stata individuata una destinazione pubblica del pulsante Prenota.")
-        elif (audit.get("bookingEngine") or {}).get("status")!="provider_identified":
+        elif (audit.get("bookingEngine") or {}).get("status") not in {"provider_identified","provider_unknown"}:
             audit["bookingEngine"]={
                 "status":preflight_engine.get("status") or "provider_unknown",
                 "provider":preflight_engine.get("provider") or "",
