@@ -65,6 +65,8 @@ def _provider(host: str) -> str:
         return "Kross Booking"
     if host == "book.ermeshotels.com" or host.endswith(".book.ermeshotels.com"):
         return "ErmesHotels"
+    if host.endswith(".praenoto.it"):
+        return "Praenoto (Booking Designer)"
     return ""
 
 
