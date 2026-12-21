@@ -237,6 +237,20 @@ class TestLeonardoBookingFlow(unittest.TestCase):
                 if isinstance(node,ast.If):
                     self.assertNotIn("searchedTotal",ast.unparse(node.test))
 
+    def test_unknown_provider_is_not_a_commercial_search_gate(self):
+        network=(ROOT/"velora_agent_network.py").read_text(encoding="utf-8")
+        commercial=(ROOT/"velora_direct_commercial.py").read_text(encoding="utf-8")
+        first=network.index('elif agent == "official_site":')
+        section=network[first:network.index("else:  # reviews only",first)]
+        self.assertLess(section.index("await follow_booking_cta(site,preflight_engine)"),
+                        section.index("await probe_direct_stays("))
+        self.assertIn('audited_engine.get("status") in {"provider_identified","provider_unknown"}',section)
+        self.assertIn('if booking_url:',section)
+        self.assertIn("visible_booking_form",commercial)
+        self.assertIn('controls=page.locator("a:visible,button:visible',commercial)
+        self.assertIn('if info.get("disabled") or info.get("inForm"):',commercial)
+        self.assertIn('await context.route("**/*",guard_navigation)',commercial)
+
     def test_header_prenota_is_scored_above_other_booking_links(self):
         import inspect
         from velora_direct_stays import _navigate_booking_engine,discover_direct_engine
