@@ -11601,7 +11601,8 @@ REVIEW_ACTIONS = {
 REVIEW_POSITIVE_CUES = (
     "ottim","eccellent","stupend","fantastic","perfett","bellissim","bello","bella","gradevol","piacevol",
     "pulit","impeccabil","curat","comodo","comoda","spazios","tranquill","silenzios","gentil","disponibil","ospital","rilassant","suggestiv","immers",
-    "consigliat","buon","buona","super","facile","vicin","relax","meravigli","accoglient","top"
+    "consigliat","buon","buona","super","facile","vicin","relax","meravigli","accoglient","top",
+    "excellent","wonderful","beautiful","comfortable","spotless","lovely","friendly","helpful","amazing","great","clean","delicious"
 )
 
 REVIEW_NEGATIVE_CUES = (
@@ -11610,7 +11611,8 @@ REVIEW_NEGATIVE_CUES = (
     "vecchio","vecchia","vecchi","vecchie","datato","datata","datati","datate","deludent","pessim","male","difficil",
     "odore","costos","caro","cara","lontan","piccol","strett","caldo eccessivo","problema","problemi","peccato",
     "poca pulizia","poco pulit","scarsa pulizia","scarsa manutenzione","trascurat","da rinnovare","da rifare",
-    "trattamento da 2","esperienza negativa","unico punto a favore","unico aspetto positivo"
+    "trattamento da 2","esperienza negativa","unico punto a favore","unico aspetto positivo",
+    "dirty","unclean","noisy","broken","uncomfortable","disappointing","overpriced","not working","poor","rude","unfriendly"
 )
 
 REVIEW_NEGATIVE_PATTERNS = (
@@ -11641,7 +11643,7 @@ def _review_snippet(value: str, limit: int = 180) -> str:
 def _review_fragments(text: str) -> list[str]:
     # Google talvolta concatena frasi senza spazio dopo il punto.
     normalized=re.sub(r"([.!?;])(?=[A-ZÀ-Ý0-9])",r"\1 ",str(text or ""))
-    pieces=re.split(r"(?<=[.!?;])\s+|\n+",normalized)
+    pieces=re.split(r"(?<=[.!?;])\s+|\n+|\s+[—–]\s+|(?:,\s*|\s+)\b(?:ma|però|tuttavia|but|however)\b\s+",normalized,flags=re.I)
     return [re.sub(r"\s+"," ",piece).strip() for piece in pieces if piece and piece.strip()]
 
 def _theme_contexts(fragment: str, keywords: tuple[str,...]) -> list[str]:
@@ -11664,7 +11666,9 @@ def _theme_contexts(fragment: str, keywords: tuple[str,...]) -> list[str]:
             continue
         first=key_parts[0]
         for idx,word in enumerate(normalized):
-            if not first or not (first in word or word in first):
+            if not first or not (word==first or (len(first)>=5 and word.startswith(first))):
+                continue
+            if len(key_parts)>1 and normalized[idx:idx+len(key_parts)]!=key_parts:
                 continue
             lo=max(0,idx-5)
             hi=min(len(words),idx+9)
@@ -11673,9 +11677,9 @@ def _theme_contexts(fragment: str, keywords: tuple[str,...]) -> list[str]:
             if snippet and marker not in seen:
                 seen.add(marker)
                 contexts.append(snippet)
-            if len(contexts)>=4:
+            if len(contexts)>=6:
                 return contexts
-    return contexts or [clean]
+    return contexts
 
 def _local_review_sentiment(fragment: str, star) -> str:
     norm=_review_norm(fragment)
@@ -11718,7 +11722,7 @@ def _signal_phrase(fragment: str, keywords: tuple[str,...], sentiment: str) -> s
             keyword_tokens.append(first)
     hit=None
     for idx,word in enumerate(norm_words):
-        if any(token and (token in word or word in token) for token in keyword_tokens):
+        if any(token and (word==token or (len(token)>=5 and word.startswith(token))) for token in keyword_tokens):
             hit=idx
             break
     if hit is None:
@@ -11758,6 +11762,8 @@ def analyze_review_sample(reviews: list[dict]) -> dict:
             words[base]=words.get(base,0)+1
 
         fragments=_review_fragments(text) or [text]
+        if review.get("positive") or review.get("negative"):
+            fragments=[part for field in ("positive","negative") for part in _review_fragments(str(review.get(field) or ""))] or fragments
         # Booking supplies explicit positive/negative fields; use their polarity
         # only for matched contexts, not for the entire review.
         explicit_pos=_review_norm(str(review.get("positive") or ""))
