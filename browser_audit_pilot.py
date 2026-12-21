@@ -12341,32 +12341,6 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                         break
         except Exception:
             pass
-        # Ordina per più recenti quando disponibile.
-        try:
-            sort_button=None
-            for selector in (
-                "button[aria-label*='ordina recensioni' i]","button[aria-label*='sort reviews' i]",
-                "button[jsaction*='reviewSort']","button:has-text('Ordina')","button:has-text('Sort')",
-            ):
-                loc=page.locator(selector).first
-                if await loc.count() and await loc.is_visible(timeout=250):
-                    sort_button=loc; break
-            if sort_button is not None:
-                await sort_button.click(timeout=1600)
-                await page.wait_for_timeout(550)
-                for selector in (
-                    "[role='menuitemradio']:has-text('Più recenti')",
-                    "[role='menuitemradio']:has-text('Newest')",
-                    "div[role='menuitemradio']:has-text('Più recenti')",
-                ):
-                    opt=page.locator(selector).first
-                    if await opt.count() and await opt.is_visible(timeout=250):
-                        await opt.click(timeout=1600)
-                        await page.wait_for_timeout(1200)
-                        break
-        except Exception:
-            pass
-
         # Hotel Maps exposes separate source and sort dropdowns (unlike the
         # usual business review panel). Anchor to the review-search field.
         hotel_panel=False
@@ -12486,29 +12460,8 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                     if source_filter!="Google":
                         await page.keyboard.press("Escape")
                     break
-                # Match the recorded operator path: keep the current order,
-                # rather than changing the sort after selecting Google.
-                sort_filter="predefinito (percorso operatore)"
-                for selector in ():
-                    loc=page.locator(selector).first
-                    if not await loc.is_visible(timeout=250):
-                        continue
-                    await loc.click(timeout=1400)
-                    await page.wait_for_timeout(400)
-                    for option in ("[role='option']","[role='menuitem']","[role='menuitemradio']","[role='listbox'] button","[role='menu'] button"):
-                        opts=page.locator(option)
-                        for idx in range(min(await opts.count(),20)):
-                            item=opts.nth(idx)
-                            label=(await item.inner_text(timeout=500)).strip()
-                            if await item.is_visible(timeout=150) and re.fullmatch(r"(?:più recenti|dal più recente|newest|most recent)",label,re.I):
-                                await item.click(timeout=1400)
-                                sort_filter="più recenti"
-                                break
-                        if sort_filter=="più recenti":
-                            break
-                    if sort_filter!="più recenti":
-                        await page.keyboard.press("Escape")
-                    break
+                # Preserve the selected order from the operator path.
+                sort_filter=str(hotel_info.get("sort") or "predefinito").strip()
                 await page.wait_for_timeout(1000)
                 final_controls=await hotel_review_controls()
                 hotel_detection_log.append(final_controls)
@@ -12799,6 +12752,9 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                 stop_reason="tempo operativo esaurito"
                 break
             try:
+                if not opened:
+                    stop_reason="pannello recensioni non confermato"
+                    break
                 feed=await locate_google_review_feed()
                 # Expand visible reviews before retaining them, so a virtualized
                 # list cannot discard the longer version on the next scroll.
@@ -12891,7 +12847,7 @@ async def google_reputation_observation(context, data: dict, *, debug_dir=None) 
                             break
                         stagnant=0
                         continue
-                if (stagnant>=4 and count>=100 and not hotel_panel) or stagnant>=7 or len(collected_reviews)>=google_review_target(review_count):
+                if stagnant>=7 or len(collected_reviews)>=google_review_target(review_count):
                     stop_reason="nessun progresso nel pannello pubblico" if stagnant>=4 else "obiettivo campione raggiunto"
                     break
                 scroll_passes+=1
